@@ -40,14 +40,12 @@ if not exist "node_modules" (
   )
 )
 
-if not exist "dist" (
-  echo [*] Preparando la aplicacion...
-  call npm run build
-  if errorlevel 1 (
-    echo [!] Error compilando la aplicacion.
-    pause
-    exit /b 1
-  )
+echo [*] Preparando la aplicacion...
+call npm run build
+if errorlevel 1 (
+  echo [!] Error compilando la aplicacion.
+  pause
+  exit /b 1
 )
 
 echo.

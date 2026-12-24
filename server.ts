@@ -20,19 +20,40 @@ const JOBS_DIR = path.join(WORK_DIR, 'jobs');
 fs.mkdirSync(SOURCES_DIR, { recursive: true });
 fs.mkdirSync(JOBS_DIR, { recursive: true });
 
-// Detect whether installed ffmpeg uses `-fps_mode` (FFmpeg 5.1+ / 7 / 8) or `-vsync` (FFmpeg 4.x)
+// Detect whether installed ffmpeg supports `-fps_mode cfr` (FFmpeg 5.1+ / 6 / 7 / 8)
+// or legacy `-vsync cfr` (FFmpeg 4.x). Avoids `-h full` which overflows execFileSync's
+// default 1 MB buffer on Windows FFmpeg 7/8 and wrongly fell back to removed `-vsync`!
 function detectCfrArgs(): string[] {
+  const probeFlag = (flag: '-fps_mode' | '-vsync'): boolean => {
+    try {
+      execFileSync(
+        'ffmpeg',
+        ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'nullsrc=s=16x16:d=0.01', flag, 'cfr', '-f', 'null', '-'],
+        { stdio: 'ignore', timeout: 5000 }
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  if (probeFlag('-fps_mode')) return ['-fps_mode', 'cfr'];
+  if (probeFlag('-vsync')) return ['-vsync', 'cfr'];
+
+  // Fallback by major version if nullsrc/lavfi is unavailable in a custom build
   try {
-    const out = execFileSync('ffmpeg', ['-hide_banner', '-h', 'full'], {
+    const ver = execFileSync('ffmpeg', ['-hide_banner', '-version'], {
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 4000,
     });
-    if (out.includes('-fps_mode')) return ['-fps_mode', 'cfr'];
+    const m = /ffmpeg version n?(\d+)\./i.exec(ver);
+    if (m && Number(m[1]) >= 6) return ['-fps_mode', 'cfr'];
   } catch {
-    // fallback below
+    // ignore
   }
-  return ['-vsync', 'cfr'];
+
+  return [];
 }
 const CFR_ARGS = detectCfrArgs();
 
