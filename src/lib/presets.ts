@@ -133,3 +133,50 @@ export const DEFAULT_COLOR_SETTINGS: ColorSettings = {
   motionBlur: 0,
   impactPulse: 0,
 };
+
+export function cloneColorSettings(c?: ColorSettings): ColorSettings {
+  return { ...(c ?? DEFAULT_COLOR_SETTINGS) };
+}
+
+export function getSegmentColor(
+  seg: { color?: ColorSettings } | null | undefined,
+  fallback: ColorSettings = DEFAULT_COLOR_SETTINGS
+): ColorSettings {
+  return seg?.color ? { ...DEFAULT_COLOR_SETTINGS, ...seg.color } : fallback;
+}
+
+export function getSegmentAspect<
+  T extends { mode: 'original' | '9:16' | '16:9' | '1:1'; blurFill: boolean; zoom: number; cropOffsetX: number; cropOffsetY: number }
+>(
+  seg: { zoom?: number; cropOffsetX?: number; cropOffsetY?: number } | null | undefined,
+  baseAspect: T
+): T {
+  return {
+    ...baseAspect,
+    zoom: seg?.zoom ?? 1,
+    cropOffsetX: seg?.cropOffsetX ?? 0,
+    cropOffsetY: seg?.cropOffsetY ?? 0,
+  };
+}
+
+export function hasCustomSegmentImage(seg: {
+  zoom?: number;
+  cropOffsetX?: number;
+  cropOffsetY?: number;
+  color?: ColorSettings;
+}): boolean {
+  if ((seg.zoom ?? 1) > 1.01) return true;
+  if (Math.abs(seg.cropOffsetX ?? 0) > 0.01) return true;
+  if (Math.abs(seg.cropOffsetY ?? 0) > 0.01) return true;
+  const c = seg.color;
+  if (!c) return false;
+  return (
+    Math.abs(c.brightness) > 0.005 ||
+    Math.abs(c.contrast - 1) > 0.01 ||
+    Math.abs(c.saturation - 1) > 0.01 ||
+    c.vignette > 0.02 ||
+    c.sharpen > 0.02 ||
+    c.motionBlur > 0.02 ||
+    c.impactPulse > 0.02
+  );
+}

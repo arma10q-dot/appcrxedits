@@ -45,6 +45,14 @@ export interface ClipSegment {
   curvePreset: VelocityPresetId;
   /** Curve points in [0..1] normalized over this clip */
   curvePoints: VelocityPoint[];
+  /** Per-clip zoom multiplier (1.0 = no zoom) */
+  zoom?: number;
+  /** Per-clip horizontal crop/pan offset (-1 to 1) */
+  cropOffsetX?: number;
+  /** Per-clip vertical crop/pan offset (-1 to 1) */
+  cropOffsetY?: number;
+  /** Per-clip color & FX settings (defaults to DEFAULT_COLOR_SETTINGS) */
+  color?: ColorSettings;
 }
 
 export interface ColorSettings {

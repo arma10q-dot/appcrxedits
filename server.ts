@@ -49,11 +49,17 @@ interface ClipSegment {
   speed: number;
   useCurve: boolean;
   curvePoints: VelocityPoint[];
+  zoom?: number;
+  cropOffsetX?: number;
+  cropOffsetY?: number;
+  color?: ColorSettings;
 }
 
 interface AspectSettings {
   mode: 'original' | '9:16' | '16:9' | '1:1';
   blurFill: boolean;
+  cropOffsetX?: number;
+  cropOffsetY?: number;
   zoom: number;
 }
 
@@ -353,23 +359,42 @@ interface SubSlice {
   end: number;
   speed: number;
   outDuration: number;
+  zoom: number;
+  cropOffsetX: number;
+  cropOffsetY: number;
+  color: ColorSettings;
 }
 
 /**
- * Expands user segments into crisp constant-speed slices so ffmpeg's
- * native minterpolate handles BOTH constant slow-mo AND smooth velocity ramps
- * with ZERO duplicate frames!
+ * Expands user segments into crisp constant-speed slices carrying each segment's
+ * own zoom, crop offset, and color adjustments.
  */
-function expandSegmentsToSlices(segments: ClipSegment[], srcDuration: number): SubSlice[] {
+function expandSegmentsToSlices(
+  segments: ClipSegment[],
+  srcDuration: number,
+  defaultAspect: AspectSettings,
+  defaultColor: ColorSettings
+): SubSlice[] {
   const slices: SubSlice[] = [];
   for (const seg of segments) {
     const start = clamp(Number(seg.start) || 0, 0, Math.max(0, srcDuration - 0.02));
     const end = clamp(Number(seg.end) || srcDuration, start + 0.02, srcDuration);
     const dur = end - start;
+    const zoom = clamp(Number(seg.zoom ?? defaultAspect.zoom ?? 1), 1, 2);
+    const cropOffsetX = clamp(Number(seg.cropOffsetX ?? defaultAspect.cropOffsetX ?? 0), -1, 1);
+    const cropOffsetY = clamp(Number(seg.cropOffsetY ?? defaultAspect.cropOffsetY ?? 0), -1, 1);
+    const color: ColorSettings = {
+      brightness: Number(seg.color?.brightness ?? defaultColor.brightness ?? 0),
+      contrast: Number(seg.color?.contrast ?? defaultColor.contrast ?? 1),
+      saturation: Number(seg.color?.saturation ?? defaultColor.saturation ?? 1),
+      vignette: Number(seg.color?.vignette ?? defaultColor.vignette ?? 0),
+      sharpen: Number(seg.color?.sharpen ?? defaultColor.sharpen ?? 0),
+      motionBlur: Number(seg.color?.motionBlur ?? defaultColor.motionBlur ?? 0),
+    };
 
     if (!seg.useCurve || !seg.curvePoints || seg.curvePoints.length < 2) {
       const speed = clamp(Number(seg.speed) || 1, 0.05, 4);
-      slices.push({ start, end, speed, outDuration: dur / speed });
+      slices.push({ start, end, speed, outDuration: dur / speed, zoom, cropOffsetX, cropOffsetY, color });
       continue;
     }
 
@@ -381,7 +406,16 @@ function expandSegmentsToSlices(segments: ClipSegment[], srcDuration: number): S
       const s1 = i === count - 1 ? end : start + (i + 1) * dt;
       const midT = (i + 0.5) / count;
       const speed = evaluateCurve(seg.curvePoints, midT);
-      slices.push({ start: s0, end: s1, speed, outDuration: (s1 - s0) / speed });
+      slices.push({
+        start: s0,
+        end: s1,
+        speed,
+        outDuration: (s1 - s0) / speed,
+        zoom,
+        cropOffsetX,
+        cropOffsetY,
+        color,
+      });
     }
   }
   return slices;
@@ -390,19 +424,26 @@ function expandSegmentsToSlices(segments: ClipSegment[], srcDuration: number): S
 function buildScaleFilter(
   width: number,
   height: number,
-  aspect: AspectSettings
+  zoomRaw: number,
+  cropOffsetXRaw: number,
+  cropOffsetYRaw: number
 ): string {
-  const zoom = clamp(aspect.zoom || 1, 1, 2);
-  if (zoom > 1.01) {
-    const zW = Math.round((width * zoom) / 2) * 2;
-    const zH = Math.round((height * zoom) / 2) * 2;
-    return `scale=${zW}:${zH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${width}:${height}`;
-  }
-  return `scale=${width}:${height}:force_original_aspect_ratio=increase:flags=lanczos,crop=${width}:${height}`;
+  const zoom = clamp(zoomRaw || 1, 1, 2);
+  const ox = clamp(cropOffsetXRaw || 0, -1, 1);
+  const oy = clamp(cropOffsetYRaw || 0, -1, 1);
+  const zW = Math.max(width, Math.round((width * zoom) / 2) * 2);
+  const zH = Math.max(height, Math.round((height * zoom) / 2) * 2);
+  const cropX = `(iw-${width})*${((1 + ox) * 0.5).toFixed(4)}`;
+  const cropY = `(ih-${height})*${((1 + oy) * 0.5).toFixed(4)}`;
+  return `scale=${zW}:${zH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${width}:${height}:x='${cropX}':y='${cropY}'`;
 }
 
-function buildColorFilter(color: ColorSettings): string {
+function buildColorFilter(color: ColorSettings, skipTmix: boolean): string {
   const parts: string[] = [];
+  if (!skipTmix && color.motionBlur > 0.08) {
+    const wCenter = (1 + (1 - clamp(color.motionBlur, 0, 1)) * 3).toFixed(2);
+    parts.push(`tmix=frames=3:weights='1 ${wCenter} 1'`);
+  }
   if (color.sharpen > 0.02) {
     const amt = clamp(color.sharpen * 1.4, 0.1, 1.5).toFixed(2);
     parts.push(`unsharp=5:5:${amt}:5:5:0.0`);
@@ -442,26 +483,26 @@ function buildMotionFilter(
 
   if (engine === 'frame_blend') {
     const style = blendStyle || 'seda';
+    // Use scene=100 so fast Free Fire flicks, flashes, and red damage numbers NEVER
+    // disable interpolation and snap into choppy duplicate frames!
     if (style === 'nitida') {
-      // Tight mid-transition blend + clarity sharpening: zero water distortion, crisp Free Fire silhouettes & red numbers
-      return `framerate=fps=${outFps}:interp_start=64:interp_end=192:scene=8.2,unsharp=5:5:0.6:5:5:0.0`;
+      return `framerate=fps=${outFps}:interp_start=64:interp_end=192:scene=100,unsharp=5:5:0.55:5:5:0.0`;
     }
     if (style === 'cine') {
-      // Filmic 3-frame weighted shutter trail (RSMB-inspired montage look, zero warping)
-      return `framerate=fps=${outFps}:interp_start=0:interp_end=255:scene=8.2,tmix=frames=3:weights='1 2.2 1',unsharp=5:5:0.35:5:5:0.0`;
+      return `framerate=fps=${outFps}:interp_start=0:interp_end=255:scene=100,tmix=frames=3:weights='1 2.2 1',unsharp=5:5:0.35:5:5:0.0`;
     }
-    // 'seda' (default): full silky blend with subtle anti-blur luma sharpening
-    return `framerate=fps=${outFps}:interp_start=0:interp_end=255:scene=8.2,unsharp=5:5:0.45:5:5:0.0`;
+    // 'seda' (default): full continuous blend with crisp anti-blur luma sharpening
+    return `framerate=fps=${outFps}:interp_start=0:interp_end=255:scene=100,unsharp=5:5:0.42:5:5:0.0`;
   }
 
   // Optional optical flow mode
   if (isPreview || quality === 'fast') {
-    return `minterpolate=fps=${outFps}:mi_mode=mci:mc_mode=obmc:me_mode=bilat:vsbmc=0:mb_size=16:search_param=16:scd=fdiff:scd_threshold=14`;
+    return `minterpolate=fps=${outFps}:mi_mode=mci:mc_mode=obmc:me_mode=bilat:vsbmc=0:mb_size=16:search_param=16:scd=none`;
   }
   if (quality === 'ultra') {
-    return `minterpolate=fps=${outFps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:mb_size=8:search_param=32:me=umh:scd=fdiff:scd_threshold=14`;
+    return `minterpolate=fps=${outFps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:mb_size=8:search_param=32:me=umh:scd=none`;
   }
-  return `minterpolate=fps=${outFps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:mb_size=16:search_param=24:scd=fdiff:scd_threshold=14`;
+  return `minterpolate=fps=${outFps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:mb_size=16:search_param=24:scd=none`;
 }
 
 function runFfmpeg(
@@ -523,11 +564,13 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
   const finalW = Math.max(64, Math.round(targetW / 2) * 2);
   const finalH = Math.max(64, Math.round(targetH / 2) * 2);
 
-  // For slow-motion optical flow at 1440p, keep CRF super crisp while avoiding massive RAM blowup
+  // Use smooth quality-targeted VBR instead of rigid CBR so 1080p/1440p 120/240 FPS plays smoothly everywhere
   const preset = isPreview ? 'ultrafast' : 'veryfast';
-  const bitrateStr = `${Math.max(4, Math.min(80, body.bitrateMbps || 32))}M`;
+  const reqBitrate = Math.max(4, Math.min(80, body.bitrateMbps || 32));
+  const exportCrf = reqBitrate >= 45 ? '15' : reqBitrate >= 28 ? '17' : '19';
+  const maxRateStr = `${Math.min(80, Math.round(reqBitrate * 1.8))}M`;
 
-  const slices = expandSegmentsToSlices(body.segments, src.duration);
+  const slices = expandSegmentsToSlices(body.segments, src.duration, body.aspect, body.color);
   if (slices.length === 0) {
     throw new Error('No hay clips para renderizar.');
   }
@@ -558,8 +601,6 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
   const jobDir = path.join(JOBS_DIR, job.id);
   await fsp.mkdir(jobDir, { recursive: true });
 
-  const colorFilter = buildColorFilter(body.color);
-  const scaleSimple = buildScaleFilter(finalW, finalH, body.aspect);
   const useBlurFill =
     body.aspect.mode !== 'original' &&
     body.aspect.blurFill &&
@@ -573,7 +614,7 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
   const maxDim = Math.max(finalW, finalH);
   const h264Level = isPreview ? '4.2' : outFps >= 200 || maxDim > 1920 ? '5.2' : outFps >= 95 ? '5.1' : '4.2';
 
-  // Render slices in parallel (up to 3 concurrent ffmpeg processes on our 8-core CPU!)
+  // Render slices in parallel (up to 3 concurrent ffmpeg processes)
   const concurrency = Math.min(3, slices.length);
   let cursor = 0;
 
@@ -595,24 +636,39 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
         src.detectedFps,
         isPreview
       );
+      const alreadyHasTmix = motionFilter.includes('tmix=');
+      const colorFilter = buildColorFilter(sl.color, alreadyHasTmix);
+      const scaleSimple = buildScaleFilter(finalW, finalH, sl.zoom, sl.cropOffsetX, sl.cropOffsetY);
+
+      // Pad input read slightly so `framerate` / `minterpolate` ALWAYS has the real next source frame
+      // to interpolate against (eliminating frozen tail frames & stutter across curve slices!), then
+      // trim strictly to the exact output duration.
+      const baseTailPad = Math.min(0.25, Math.max(0.06, 3 / Math.max(15, src.detectedFps)));
+      const availableAfter = Math.max(0, src.duration - sl.end);
+      const inputDur = (sl.end - sl.start) + Math.min(baseTailPad, availableAfter);
 
       const postFilters = [
         ...(isPreview && body.engine === 'optical_flow' && sl.speed < 0.99 && src.detectedFps > 65 ? ['fps=60'] : []),
         `setpts=${ptsMult}*(PTS-STARTPTS)`,
         'format=yuv420p',
         motionFilter,
+        `trim=duration=${sl.outDuration.toFixed(5)}`,
+        'setpts=PTS-STARTPTS',
         ...(colorFilter ? [colorFilter] : []),
         'format=yuv420p',
         'setsar=1',
       ].join(',');
 
-      // Build exact filter_complex so blur-fill vertical 9:16 works seamlessly too
+      // Build exact filter_complex so blur-fill vertical 9:16 works seamlessly with per-clip zoom too
       let filterArgs: string[];
       if (useBlurFill) {
+        const fgScale = sl.zoom > 1.01
+          ? `scale=${Math.round((finalW * sl.zoom) / 2) * 2}:${Math.round((finalH * sl.zoom) / 2) * 2}:force_original_aspect_ratio=decrease:flags=lanczos`
+          : `scale=${finalW}:${finalH}:force_original_aspect_ratio=decrease:flags=lanczos`;
         const fc =
           `[0:v]split=2[bg][fg];` +
           `[bg]scale=${finalW}:${finalH}:force_original_aspect_ratio=increase,crop=${finalW}:${finalH},boxblur=20:3,eq=brightness=-0.12:saturation=1.1[bgout];` +
-          `[fg]scale=${finalW}:${finalH}:force_original_aspect_ratio=decrease:flags=lanczos[fgout];` +
+          `[fg]${fgScale}[fgout];` +
           `[bgout][fgout]overlay=(W-w)/2:(H-h)/2,${postFilters}[vout]`;
         filterArgs = ['-filter_complex', fc, '-map', '[vout]'];
       } else {
@@ -625,7 +681,7 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
         '-loglevel', 'error',
         '-progress', 'pipe:1',
         '-ss', sl.start.toFixed(4),
-        '-t', (sl.end - sl.start).toFixed(4),
+        '-t', inputDur.toFixed(4),
         '-i', src.filePath,
         ...filterArgs,
         '-an',
@@ -643,7 +699,7 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
         '-color_trc', 'bt709',
         ...(isPreview
           ? ['-crf', '22']
-          : ['-b:v', bitrateStr, '-maxrate', bitrateStr, '-bufsize', bitrateStr]),
+          : ['-crf', exportCrf, '-maxrate', maxRateStr, '-bufsize', maxRateStr]),
         '-f', 'mpegts',
         outPath,
       ];

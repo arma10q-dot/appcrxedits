@@ -16,6 +16,7 @@ import {
 } from './opticalFlow';
 import { computeAspectDimensions, drawFramedSource, seekVideo } from './mediaUtils';
 import { computeImpactPulse, mapOutToSrc } from './timeMath';
+import { getSegmentAspect, getSegmentColor } from './presets';
 
 export interface ExportJobParams {
   clip: ClipInfo;
@@ -80,7 +81,7 @@ interface CachedSrcFrame {
  * use the upgraded 3-level hierarchical forward-backward optical flow engine.
  */
 export async function exportSlowMoVideo(params: ExportJobParams): Promise<void> {
-  const { clip, timeMap, aspect, color, impactMarkers, config, signal, onProgress } = params;
+  const { clip, segments, timeMap, aspect, color, impactMarkers, config, signal, onProgress } = params;
 
   if (timeMap.totalOutDuration <= 0.05) {
     onProgress({
@@ -159,9 +160,17 @@ export async function exportSlowMoVideo(params: ExportJobParams): Promise<void> 
   const flowCache = new Map<string, MotionField>();
   const maxSrcFrameIdx = Math.max(0, Math.floor((video.duration - 0.005) * effectiveSrcFps));
 
-  const getSrcFrame = async (idx: number, pulseZoom: number): Promise<Uint8ClampedArray> => {
+  const getSrcFrame = async (
+    idx: number,
+    pulseZoom: number,
+    frameAspect: AspectSettings
+  ): Promise<Uint8ClampedArray> => {
     const safeIdx = Math.max(0, Math.min(maxSrcFrameIdx, idx));
-    const cacheKey = pulseZoom > 0.02 ? -1 : safeIdx;
+    const hasCustomAspect =
+      frameAspect.zoom > 1.01 ||
+      Math.abs(frameAspect.cropOffsetX) > 0.01 ||
+      Math.abs(frameAspect.cropOffsetY) > 0.01;
+    const cacheKey = pulseZoom > 0.02 || hasCustomAspect ? -1 : safeIdx;
     if (cacheKey >= 0 && cache.has(cacheKey)) {
       return cache.get(cacheKey)!.data;
     }
@@ -175,7 +184,7 @@ export async function exportSlowMoVideo(params: ExportJobParams): Promise<void> 
       video.videoHeight || clip.height,
       width,
       height,
-      aspect,
+      frameAspect,
       pulseZoom
     );
     const data = new Uint8ClampedArray(frameCtx.getImageData(0, 0, width, height).data);
@@ -213,18 +222,22 @@ export async function exportSlowMoVideo(params: ExportJobParams): Promise<void> 
 
   const renderFrameAt = async (outTime: number) => {
     const sample = mapOutToSrc(timeMap, outTime);
+    const seg = segments.find((s) => s.id === sample.segmentId) ?? null;
+    const frameAspect = getSegmentAspect(seg, aspect);
+    const frameColor = getSegmentColor(seg, color);
+
     const exactSrcFrame = sample.srcTime * effectiveSrcFps;
     const idxA = Math.floor(exactSrcFrame);
     const idxB = Math.min(maxSrcFrameIdx, idxA + 1);
     const alpha = exactSrcFrame - idxA;
 
-    const pulse = computeImpactPulse(sample.srcTime, impactMarkers, color.impactPulse);
+    const pulse = computeImpactPulse(sample.srcTime, impactMarkers, frameColor.impactPulse);
     const isSlowNow = sample.speed < 0.99;
 
     // Only interpolate frames on actual slow-motion clips — untouched 1.0x clips stay razor sharp!
     if (isSlowNow && alpha > 0.02 && alpha < 0.98 && idxA !== idxB && config.engine !== 'exact') {
-      const dataA = await getSrcFrame(idxA, pulse);
-      const dataB = await getSrcFrame(idxB, pulse);
+      const dataA = await getSrcFrame(idxA, pulse, frameAspect);
+      const dataB = await getSrcFrame(idxB, pulse, frameAspect);
       let flow: MotionField | null = null;
       if (config.engine === 'optical_flow') {
         flow = getFlow(idxA, idxB, dataA, dataB);
@@ -238,24 +251,24 @@ export async function exportSlowMoVideo(params: ExportJobParams): Promise<void> 
         config.engine,
         flow,
         outImgData.data,
-        color.motionBlur
+        frameColor.motionBlur
       );
     } else {
       const chosenIdx = alpha >= 0.5 && idxA !== idxB ? idxB : idxA;
-      const data = await getSrcFrame(chosenIdx, pulse);
+      const data = await getSrcFrame(chosenIdx, pulse, frameAspect);
       outImgData.data.set(data);
     }
 
     const hasFx =
-      color.sharpen > 0.02 ||
-      Math.abs(color.contrast - 1) > 0.01 ||
-      Math.abs(color.brightness) > 0.005 ||
-      Math.abs(color.saturation - 1) > 0.01 ||
-      color.vignette > 0.02 ||
+      frameColor.sharpen > 0.02 ||
+      Math.abs(frameColor.contrast - 1) > 0.01 ||
+      Math.abs(frameColor.brightness) > 0.005 ||
+      Math.abs(frameColor.saturation - 1) > 0.01 ||
+      frameColor.vignette > 0.02 ||
       pulse > 0.005;
 
     if (hasFx) {
-      applyPostFxInPlace(outImgData.data, width, height, color, pulse, scratchBuf);
+      applyPostFxInPlace(outImgData.data, width, height, frameColor, pulse, scratchBuf);
     }
     workCtx.putImageData(outImgData, 0, 0);
   };

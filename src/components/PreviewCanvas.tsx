@@ -549,6 +549,14 @@ export function PreviewCanvas({
             playsInline
             muted={hasServerPreview ? true : muted}
             onClick={onTogglePlay}
+            style={
+              !hasServerPreview && aspect.zoom > 1.01
+                ? {
+                    transform: `translate(${-aspect.cropOffsetX * (aspect.zoom - 1) * 50}%, ${-aspect.cropOffsetY * (aspect.zoom - 1) * 50}%) scale(${aspect.zoom})`,
+                    transformOrigin: 'center center',
+                  }
+                : undefined
+            }
             className={`w-full h-full object-contain cursor-pointer ${
               useDirectVideo ? 'block' : 'hidden'
             }`}

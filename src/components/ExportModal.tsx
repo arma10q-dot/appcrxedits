@@ -34,6 +34,7 @@ interface ExportModalProps {
   flowQuality: FlowQuality;
   outputFps: OutputFpsOption;
   impactMarkers: number[];
+  onChangeEngine?: (e: EngineMode) => void;
   onChangeOutputFps?: (fps: OutputFpsOption) => void;
   onChangeBlendStyle?: (b: BlendStyle) => void;
   ensureUploaded?: (onProgress?: (pct: number) => void, signal?: AbortSignal) => Promise<string>;
@@ -53,6 +54,7 @@ export function ExportModal({
   flowQuality,
   outputFps,
   impactMarkers,
+  onChangeEngine,
   onChangeOutputFps,
   onChangeBlendStyle,
   ensureUploaded,
@@ -72,9 +74,17 @@ export function ExportModal({
   const [downloadingPct, setDownloadingPct] = useState<number | null>(null);
   const [downloadErr, setDownloadErr] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const prevOpenRef = useRef(false);
 
+  // Every time the Export modal is opened fresh, clear any previous finished export
+  // and sync the latest editor engine, blend style, quality, and FPS!
   useEffect(() => {
-    if (open) {
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (justOpened) {
+      setProgress(null);
+      setDownloadingPct(null);
+      setDownloadErr(null);
       setConfig((prev) => ({
         ...prev,
         engine,
@@ -377,7 +387,10 @@ export function ExportModal({
                       key={opt.id}
                       type="button"
                       disabled={isRunning}
-                      onClick={() => setConfig({ ...config, engine: opt.id })}
+                      onClick={() => {
+                        setConfig({ ...config, engine: opt.id });
+                        onChangeEngine?.(opt.id);
+                      }}
                       className={`py-2 px-2 rounded-md border text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
                         config.engine === opt.id
                           ? 'border-[#F43F2C] bg-[#F43F2C]/12 text-white'

@@ -33,6 +33,9 @@ import {
   COLOR_PRESETS,
   DEFAULT_COLOR_SETTINGS,
   VELOCITY_PRESETS,
+  cloneColorSettings,
+  getSegmentAspect,
+  getSegmentColor,
 } from './lib/presets';
 import {
   detectVideoFps,
@@ -191,11 +194,11 @@ export function App() {
 
   const needsFpsBoost = outputFps > effectiveFps + 4;
 
-  // Invalidate cached preview frames when rendering engine/blend/fps/quality/aspect/color changes
+  // Invalidate all cached preview frames only when global render settings change
   useEffect(() => {
     setRamCaches(new Map());
     setServerPreviews(new Map());
-  }, [engine, blendStyle, flowQuality, sourceFpsOverride, outputFps, aspect, color]);
+  }, [engine, blendStyle, flowQuality, sourceFpsOverride, outputFps, aspect.mode, aspect.blurFill]);
 
   // Keep playhead within ripple timeline duration
   useEffect(() => {
@@ -452,11 +455,13 @@ export function App() {
     const segA: ClipSegment = {
       ...target,
       end: srcTime,
+      color: target.color ? cloneColorSettings(target.color) : undefined,
     };
     const segB: ClipSegment = {
       ...target,
       id: `seg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       start: srcTime,
+      color: target.color ? cloneColorSettings(target.color) : undefined,
     };
 
     const next = segments.flatMap((s) => (s.id === target.id ? [segA, segB] : [s]));
@@ -530,6 +535,86 @@ export function App() {
       invalidateCacheFor(id);
     },
     [invalidateCacheFor]
+  );
+
+  const handleChangeSegmentAspect = useCallback(
+    (id: string, patch: { zoom?: number; cropOffsetX?: number; cropOffsetY?: number }) => {
+      setSegments((prev) =>
+        prev.map((s) => (s.id === id ? { ...s, ...patch } : s))
+      );
+      invalidateCacheFor(id);
+    },
+    [invalidateCacheFor]
+  );
+
+  const handleChangeSegmentColor = useCallback(
+    (id: string, nextColor: ColorSettings) => {
+      setSegments((prev) =>
+        prev.map((s) => (s.id === id ? { ...s, color: cloneColorSettings(nextColor) } : s))
+      );
+      invalidateCacheFor(id);
+    },
+    [invalidateCacheFor]
+  );
+
+  const handleResetSegmentImage = useCallback(
+    (id: string) => {
+      const next = segments.map((s) =>
+        s.id === id
+          ? {
+              ...s,
+              zoom: 1,
+              cropOffsetX: 0,
+              cropOffsetY: 0,
+              color: cloneColorSettings(DEFAULT_COLOR_SETTINGS),
+            }
+          : s
+      );
+      commitSegments(next);
+      invalidateCacheFor(id);
+    },
+    [segments, commitSegments, invalidateCacheFor]
+  );
+
+  const handleCopyImageToAllSegments = useCallback(
+    (id: string) => {
+      const src = segments.find((s) => s.id === id);
+      if (!src) return;
+      const srcColor = cloneColorSettings(src.color);
+      const next = segments.map((s) => ({
+        ...s,
+        zoom: src.zoom ?? 1,
+        cropOffsetX: src.cropOffsetX ?? 0,
+        cropOffsetY: src.cropOffsetY ?? 0,
+        color: cloneColorSettings(srcColor),
+      }));
+      commitSegments(next);
+      invalidateCacheFor();
+    },
+    [segments, commitSegments, invalidateCacheFor]
+  );
+
+  const handleMoveSegment = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      if (
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= segments.length ||
+        toIndex >= segments.length ||
+        fromIndex === toIndex
+      ) {
+        return;
+      }
+      const next = [...segments];
+      const [moved] = next.splice(fromIndex, 1);
+      next.splice(toIndex, 0, moved);
+      commitSegments(next);
+      setSelectedSegmentId(moved.id);
+      const newMap = buildTimeMap(next, 120);
+      const movedLayout = newMap.layouts.find((l) => l.segmentId === moved.id);
+      if (movedLayout) setOutTime(movedLayout.outStart);
+    },
+    [segments, commitSegments]
   );
 
   const handleApplyVelocityPreset = useCallback(
@@ -655,6 +740,9 @@ export function App() {
       setCacheLabel(engine === 'optical_flow' ? 'Flujo óptico...' : 'Mezcla suave...');
       setCacheProgress(2);
 
+      const targetAspect = getSegmentAspect(targetSeg, aspect);
+      const targetColor = getSegmentColor(targetSeg, color);
+
       const status = await startServerRender(
         {
           sourceId,
@@ -665,14 +753,8 @@ export function App() {
           outFps: outputFps,
           resolution: '720p',
           bitrateMbps: 18,
-          aspect: {
-            mode: aspect.mode,
-            blurFill: aspect.blurFill,
-            cropOffsetX: aspect.cropOffsetX,
-            cropOffsetY: aspect.cropOffsetY,
-            zoom: aspect.zoom,
-          },
-          color,
+          aspect: targetAspect,
+          color: targetColor,
           includeAudio: false,
           isPreview: true,
           filenameBase: 'preview',
@@ -696,12 +778,14 @@ export function App() {
       if (!isSegmentNativeSpeed(targetSeg)) {
         try {
           setCacheLabel('Suavizando en navegador...');
+          const targetAspect = getSegmentAspect(targetSeg, aspect);
+          const targetColor = getSegmentColor(targetSeg, color);
           const built = await buildSegmentPreviewCache({
             clip,
             segment: targetSeg,
             timeMap,
-            aspect,
-            color,
+            aspect: targetAspect,
+            color: targetColor,
             engine,
             flowQuality,
             effectiveFps,
@@ -901,8 +985,8 @@ export function App() {
                 engine={engine}
                 blendStyle={blendStyle}
                 flowQuality={flowQuality}
-                aspect={aspect}
-                color={color}
+                aspect={getSegmentAspect(currentSegment, aspect)}
+                color={getSegmentColor(currentSegment, color)}
                 impactMarkers={impactMarkers}
                 compareEnabled={compareEnabled}
                 canDeleteSegment={segments.length > 1 && selectedSegment !== null}
@@ -940,99 +1024,114 @@ export function App() {
                 </div>
               )}
 
-              {activeTab === 'efectos' && (
-                <div className="shrink-0 border-t border-[#232A35] bg-[#0E1218] p-4">
-                  <div className="max-w-[920px] mx-auto grid grid-cols-1 md:grid-cols-2 gap-5">
-                    <div className="flex flex-col gap-3">
-                      <span className="text-xs font-medium text-[#E2E8F0]">Color (opcional)</span>
-                      <div className="grid grid-cols-4 gap-1.5">
-                        {COLOR_PRESETS.map((p) => (
-                          <button
-                            key={p.id}
-                            type="button"
-                            onClick={() =>
-                              setColor((prev) => ({
-                                ...prev,
-                                preset: p.id,
-                                ...p.values,
-                              }))
+              {activeTab === 'efectos' && selectedSegment && (() => {
+                const selIdx = segments.findIndex((s) => s.id === selectedSegment.id);
+                const selColor = getSegmentColor(selectedSegment, color);
+                return (
+                  <div className="shrink-0 border-t border-[#232A35] bg-[#0E1218] p-4">
+                    <div className="max-w-[920px] mx-auto grid grid-cols-1 md:grid-cols-2 gap-5">
+                      <div className="flex flex-col gap-3">
+                        <span className="text-xs font-medium text-[#E2E8F0]">
+                          Color · solo Clip {selIdx + 1}
+                        </span>
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {COLOR_PRESETS.map((p) => (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() =>
+                                handleChangeSegmentColor(selectedSegment.id, {
+                                  ...selColor,
+                                  preset: p.id,
+                                  ...p.values,
+                                })
+                              }
+                              className={`py-2 px-2 rounded-md border text-xs font-medium cursor-pointer ${
+                                selColor.preset === p.id
+                                  ? 'border-[#F43F2C] bg-[#F43F2C]/12 text-white'
+                                  : 'border-[#232A35] bg-[#141922] text-[#CBD5E1] hover:border-[#344052]'
+                              }`}
+                            >
+                              {p.name}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-4 items-center">
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-[#CBD5E1]">Motion Blur</span>
+                            <span className="font-mono text-[#94A3B8] tabular-nums">
+                              {Math.round(selColor.motionBlur * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.02}
+                            value={selColor.motionBlur}
+                            onChange={(e) =>
+                              handleChangeSegmentColor(selectedSegment.id, {
+                                ...selColor,
+                                motionBlur: Number(e.target.value),
+                              })
                             }
-                            className={`py-2 px-2 rounded-md border text-xs font-medium cursor-pointer ${
-                              color.preset === p.id
-                                ? 'border-[#F43F2C] bg-[#F43F2C]/12 text-white'
-                                : 'border-[#232A35] bg-[#141922] text-[#CBD5E1] hover:border-[#344052]'
-                            }`}
-                          >
-                            {p.name}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-4 items-center">
-                      <div className="flex flex-col gap-1.5">
-                        <div className="flex justify-between text-[11px]">
-                          <span className="text-[#CBD5E1]">Motion Blur</span>
-                          <span className="font-mono text-[#94A3B8] tabular-nums">
-                            {Math.round(color.motionBlur * 100)}%
-                          </span>
+                            className="studio-slider"
+                          />
                         </div>
-                        <input
-                          type="range"
-                          min={0}
-                          max={1}
-                          step={0.02}
-                          value={color.motionBlur}
-                          onChange={(e) =>
-                            setColor({ ...color, motionBlur: Number(e.target.value) })
-                          }
-                          className="studio-slider"
-                        />
-                      </div>
 
-                      <div className="flex flex-col gap-1.5">
-                        <div className="flex justify-between text-[11px]">
-                          <span className="text-[#CBD5E1]">Enfoque</span>
-                          <span className="font-mono text-[#94A3B8] tabular-nums">
-                            {Math.round(color.sharpen * 100)}%
-                          </span>
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-[#CBD5E1]">Enfoque</span>
+                            <span className="font-mono text-[#94A3B8] tabular-nums">
+                              {Math.round(selColor.sharpen * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.02}
+                            value={selColor.sharpen}
+                            onChange={(e) =>
+                              handleChangeSegmentColor(selectedSegment.id, {
+                                ...selColor,
+                                sharpen: Number(e.target.value),
+                              })
+                            }
+                            className="studio-slider"
+                          />
                         </div>
-                        <input
-                          type="range"
-                          min={0}
-                          max={1}
-                          step={0.02}
-                          value={color.sharpen}
-                          onChange={(e) =>
-                            setColor({ ...color, sharpen: Number(e.target.value) })
-                          }
-                          className="studio-slider"
-                        />
-                      </div>
 
-                      <div className="flex flex-col gap-1.5">
-                        <div className="flex justify-between text-[11px]">
-                          <span className="text-[#CBD5E1]">Pulso</span>
-                          <span className="font-mono text-[#94A3B8] tabular-nums">
-                            {Math.round(color.impactPulse * 100)}%
-                          </span>
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-[#CBD5E1]">Pulso</span>
+                            <span className="font-mono text-[#94A3B8] tabular-nums">
+                              {Math.round(selColor.impactPulse * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.02}
+                            value={selColor.impactPulse}
+                            onChange={(e) =>
+                              handleChangeSegmentColor(selectedSegment.id, {
+                                ...selColor,
+                                impactPulse: Number(e.target.value),
+                              })
+                            }
+                            className="studio-slider accent-slider"
+                          />
                         </div>
-                        <input
-                          type="range"
-                          min={0}
-                          max={1}
-                          step={0.02}
-                          value={color.impactPulse}
-                          onChange={(e) =>
-                            setColor({ ...color, impactPulse: Number(e.target.value) })
-                          }
-                          className="studio-slider accent-slider"
-                        />
                       </div>
                     </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
             </div>
 
             <Inspector
@@ -1056,9 +1155,13 @@ export function App() {
               onChangeSourceFps={setSourceFpsOverride}
               onChangeOutputFps={setOutputFps}
               onChangeAspect={setAspect}
-              onChangeColor={setColor}
+              onChangeSegmentAspect={handleChangeSegmentAspect}
+              onChangeSegmentColor={handleChangeSegmentColor}
+              onResetSegmentImage={handleResetSegmentImage}
+              onCopyImageToAllSegments={handleCopyImageToAllSegments}
               onSelectSegment={handleSelectSegment}
               onDeleteSegment={handleDeleteSegment}
+              onMoveSegment={handleMoveSegment}
               onChangeSegmentSpeed={handleChangeSegmentSpeed}
               onPreCacheSegment={() => void handlePreCacheSegment()}
               onOpenCurveTab={() => setActiveTab('curva')}
@@ -1081,6 +1184,7 @@ export function App() {
             onSeekOut={setOutTime}
             onSelectSegment={handleSelectSegment}
             onUpdateSegmentBounds={handleUpdateSegmentBounds}
+            onMoveSegment={handleMoveSegment}
             onSplit={handleSplitAtPlayhead}
             onDeleteSelected={handleDeleteSelected}
             onUndo={handleUndo}
@@ -1103,6 +1207,7 @@ export function App() {
           flowQuality={flowQuality}
           outputFps={outputFps}
           impactMarkers={impactMarkers}
+          onChangeEngine={setEngine}
           onChangeOutputFps={setOutputFps}
           onChangeBlendStyle={setBlendStyle}
           ensureUploaded={ensureClipUploaded}

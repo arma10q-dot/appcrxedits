@@ -1,8 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ZoomIn, ZoomOut, Trash2, Crosshair, Scissors, Undo2, Redo2 } from 'lucide-react';
+import {
+  ZoomIn,
+  ZoomOut,
+  Trash2,
+  Crosshair,
+  Scissors,
+  Undo2,
+  Redo2,
+  ChevronsLeft,
+  ChevronLeft,
+  ChevronRight,
+} from 'lucide-react';
 import type { ClipInfo, ClipSegment, TimeMap } from '../types';
 import { findClosestThumbnail, type FilmstripFrame } from '../lib/mediaUtils';
 import { clamp, formatShortTime, mapSrcToOutInSegment } from '../lib/timeMath';
+import { hasCustomSegmentImage } from '../lib/presets';
 
 interface TimelineProps {
   clip: ClipInfo;
@@ -20,6 +32,7 @@ interface TimelineProps {
   onSeekOut: (time: number) => void;
   onSelectSegment: (id: string) => void;
   onUpdateSegmentBounds: (id: string, start: number, end: number) => void;
+  onMoveSegment: (fromIndex: number, toIndex: number) => void;
   onSplit: () => void;
   onDeleteSelected: () => void;
   onUndo: () => void;
@@ -43,6 +56,7 @@ export function Timeline({
   onSeekOut,
   onSelectSegment,
   onUpdateSegmentBounds,
+  onMoveSegment,
   onSplit,
   onDeleteSelected,
   onUndo,
@@ -51,6 +65,8 @@ export function Timeline({
 }: TimelineProps) {
   const trackRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(1);
+  const [draggedIdx, setDraggedIdx] = useState<number | null>(null);
+  const [dropTargetIdx, setDropTargetIdx] = useState<number | null>(null);
   const [dragState, setDragState] = useState<
     | null
     | { type: 'playhead' }
@@ -63,6 +79,10 @@ export function Timeline({
         pxPerSec: number;
       }
   >(null);
+
+  const selectedIndex = selectedSegmentId
+    ? segments.findIndex((s) => s.id === selectedSegmentId)
+    : -1;
 
   const totalOut = Math.max(0.1, timeMap.totalOutDuration);
 
@@ -201,6 +221,42 @@ export function Timeline({
             <span>Eliminar clip</span>
           </button>
 
+          {segments.length > 1 && selectedIndex >= 0 && (
+            <>
+              <span className="h-3.5 w-px bg-[#232A35]" aria-hidden="true" />
+              <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  disabled={selectedIndex === 0}
+                  onClick={() => onMoveSegment(selectedIndex, 0)}
+                  title="Mover clip de primero"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[#CBD5E1] hover:text-white hover:bg-[#1B222D] disabled:text-[#3E4859] disabled:hover:bg-transparent cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <ChevronsLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span className="text-[11px]">Al 1º</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedIndex === 0}
+                  onClick={() => onMoveSegment(selectedIndex, selectedIndex - 1)}
+                  title="Mover a la izquierda"
+                  className="w-6 h-6 rounded flex items-center justify-center text-[#94A3B8] hover:text-white hover:bg-[#1B222D] disabled:text-[#3E4859] disabled:hover:bg-transparent cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedIndex >= segments.length - 1}
+                  onClick={() => onMoveSegment(selectedIndex, selectedIndex + 1)}
+                  title="Mover a la derecha"
+                  className="w-6 h-6 rounded flex items-center justify-center text-[#94A3B8] hover:text-white hover:bg-[#1B222D] disabled:text-[#3E4859] disabled:hover:bg-transparent cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </>
+          )}
+
           <button
             type="button"
             onClick={onUndo}
@@ -322,20 +378,69 @@ export function Timeline({
                 ? 'Curva'
                 : `${seg.speed.toFixed(seg.speed % 1 === 0 ? 0 : 2)}×`;
 
+              const hasFx = hasCustomSegmentImage(seg);
+              const isDropTarget = dropTargetIdx === layout.segmentIndex && draggedIdx !== null && draggedIdx !== layout.segmentIndex;
+              const isDragging = draggedIdx === layout.segmentIndex;
+
               return (
                 <div
                   key={seg.id}
+                  draggable={segments.length > 1 && dragState === null}
+                  onDragStart={(e) => {
+                    if ((e.target as HTMLElement).dataset.handle) {
+                      e.preventDefault();
+                      return;
+                    }
+                    setDraggedIdx(layout.segmentIndex);
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', String(layout.segmentIndex));
+                    onSelectSegment(seg.id);
+                  }}
+                  onDragOver={(e) => {
+                    if (draggedIdx === null) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dropTargetIdx !== layout.segmentIndex) {
+                      setDropTargetIdx(layout.segmentIndex);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const fromIdx =
+                      draggedIdx !== null
+                        ? draggedIdx
+                        : parseInt(e.dataTransfer.getData('text/plain'), 10);
+                    if (!Number.isNaN(fromIdx) && fromIdx !== layout.segmentIndex) {
+                      onMoveSegment(fromIdx, layout.segmentIndex);
+                    }
+                    setDraggedIdx(null);
+                    setDropTargetIdx(null);
+                  }}
+                  onDragEnd={() => {
+                    setDraggedIdx(null);
+                    setDropTargetIdx(null);
+                  }}
                   onClick={(e) => {
                     e.stopPropagation();
                     onSelectSegment(seg.id);
                   }}
-                  className={`relative h-full rounded-[5px] overflow-hidden bg-[#151B24] transition-shadow ${
-                    isSelected
-                      ? 'ring-2 ring-inset ring-[#F43F2C] z-10'
-                      : isSlow
-                        ? 'ring-1 ring-inset ring-[#F43F2C]/55'
-                        : 'ring-1 ring-inset ring-[#2A3342]'
-                  }`}
+                  title={
+                    segments.length > 1
+                      ? `Clip #${layout.segmentIndex + 1} — arrastra para reordenar`
+                      : undefined
+                  }
+                  className={`relative h-full rounded-[5px] overflow-hidden bg-[#151B24] transition-all ${
+                    isDragging ? 'opacity-45 scale-[0.98]' : ''
+                  } ${
+                    isDropTarget
+                      ? 'ring-2 ring-inset ring-white z-20'
+                      : isSelected
+                        ? 'ring-2 ring-inset ring-[#F43F2C] z-10'
+                        : isSlow
+                          ? 'ring-1 ring-inset ring-[#F43F2C]/55'
+                          : 'ring-1 ring-inset ring-[#2A3342]'
+                  } ${segments.length > 1 ? 'cursor-grab active:cursor-grabbing' : ''}`}
                   style={{ width: `${widthPct}%`, minWidth: '4px' }}
                 >
                   {/* Segment thumbnails */}
@@ -354,6 +459,22 @@ export function Timeline({
                       )
                     )}
                   </div>
+
+                  {/* Subtle top-left order number + custom image indicator */}
+                  {(segments.length > 1 || hasFx) && (
+                    <div className="pointer-events-none absolute top-1 left-1.5 flex items-center gap-1">
+                      {segments.length > 1 && (
+                        <span className="font-mono text-[9px] font-semibold text-white bg-black/70 px-1 rounded tabular-nums">
+                          #{layout.segmentIndex + 1}
+                        </span>
+                      )}
+                      {hasFx && (
+                        <span className="font-mono text-[9px] font-semibold text-[#FF8575] bg-black/70 px-1 rounded">
+                          FX
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   {/* Subtle bottom scrim & unboxed clip metadata (speed + duration) */}
                   <div className="pointer-events-none absolute inset-x-0 bottom-0 h-6 bg-gradient-to-t from-black/80 via-black/35 to-transparent flex items-end justify-between px-1.5 pb-1">
@@ -377,6 +498,7 @@ export function Timeline({
                     <>
                       <div
                         data-handle="start"
+                        draggable={false}
                         title="Arrastrar borde izquierdo"
                         onPointerDown={(e) =>
                           startTrimDrag(e, 'trim-start', seg, layout.outDuration)
@@ -385,6 +507,7 @@ export function Timeline({
                       />
                       <div
                         data-handle="end"
+                        draggable={false}
                         title="Arrastrar borde derecho"
                         onPointerDown={(e) =>
                           startTrimDrag(e, 'trim-end', seg, layout.outDuration)

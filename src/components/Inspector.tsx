@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Trash2, Loader2, Sparkles } from 'lucide-react';
+import { Trash2, Loader2, Sparkles, ArrowUp, ArrowDown, ChevronsUp, RotateCcw, Copy } from 'lucide-react';
 import type {
   AspectRatioMode,
   AspectSettings,
@@ -12,7 +12,7 @@ import type {
   OutputFpsOption,
   SourceFpsOption,
 } from '../types';
-import { COLOR_PRESETS } from '../lib/presets';
+import { COLOR_PRESETS, getSegmentAspect, getSegmentColor } from '../lib/presets';
 import { formatShortTime, formatTimecode, isSegmentNativeSpeed } from '../lib/timeMath';
 
 interface InspectorProps {
@@ -36,9 +36,13 @@ interface InspectorProps {
   onChangeSourceFps: (fps: SourceFpsOption) => void;
   onChangeOutputFps: (fps: OutputFpsOption) => void;
   onChangeAspect: (a: AspectSettings) => void;
-  onChangeColor: (c: ColorSettings) => void;
+  onChangeSegmentAspect: (segId: string, patch: { zoom?: number; cropOffsetX?: number; cropOffsetY?: number }) => void;
+  onChangeSegmentColor: (segId: string, c: ColorSettings) => void;
+  onResetSegmentImage: (segId: string) => void;
+  onCopyImageToAllSegments: (segId: string) => void;
   onSelectSegment: (id: string) => void;
   onDeleteSegment: (id: string) => void;
+  onMoveSegment: (fromIndex: number, toIndex: number) => void;
   onChangeSegmentSpeed: (id: string, speed: number) => void;
   onPreCacheSegment: () => void;
   onOpenCurveTab: () => void;
@@ -125,9 +129,13 @@ export function Inspector({
   onChangeSourceFps,
   onChangeOutputFps,
   onChangeAspect,
-  onChangeColor,
+  onChangeSegmentAspect,
+  onChangeSegmentColor,
+  onResetSegmentImage,
+  onCopyImageToAllSegments,
   onSelectSegment,
   onDeleteSegment,
+  onMoveSegment,
   onChangeSegmentSpeed,
   onPreCacheSegment,
   onOpenCurveTab,
@@ -142,6 +150,8 @@ export function Inspector({
   const needsProcessing = isSelectedSlow || needsFpsBoost;
   const previewFps = Math.min(outputFps, 120);
   const isSelectedCached = selectedSegment ? cachedSegmentIds.has(selectedSegment.id) : false;
+  const segAspect = getSegmentAspect(selectedSegment, aspect);
+  const segColor = getSegmentColor(selectedSegment, color);
 
   return (
     <aside className="w-full lg:w-[320px] xl:w-[340px] shrink-0 border-t lg:border-t-0 lg:border-l border-[#232A35] bg-[#10141A] flex flex-col min-h-0">
@@ -410,7 +420,7 @@ export function Inspector({
         {tab === 'imagen' && (
           <>
             <div className="flex flex-col gap-2">
-              <span className="text-xs font-medium text-[#E2E8F0]">Formato de salida</span>
+              <span className="text-xs font-medium text-[#E2E8F0]">Formato del video (global)</span>
               <div className="grid grid-cols-4 gap-1 p-1 rounded-md bg-[#0B0E13] border border-[#202733]">
                 {ASPECT_OPTIONS.map((opt) => (
                   <button
@@ -441,100 +451,194 @@ export function Inspector({
                   />
                 </label>
               )}
-
-              <div className="flex flex-col gap-1.5 mt-1">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-[#CBD5E1]">Zoom</span>
-                  <span className="font-mono text-[#94A3B8] tabular-nums">
-                    {aspect.zoom.toFixed(2)}×
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={1}
-                  max={2}
-                  step={0.02}
-                  value={aspect.zoom}
-                  onChange={(e) =>
-                    onChangeAspect({ ...aspect, zoom: Number(e.target.value) })
-                  }
-                  className="studio-slider"
-                />
-              </div>
             </div>
 
             <div className="h-px bg-[#1D232E]" />
 
-            <div className="flex flex-col gap-2">
-              <span className="text-xs font-medium text-[#E2E8F0]">Color (opcional)</span>
-              <div className="grid grid-cols-2 gap-1.5">
-                {COLOR_PRESETS.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() =>
-                      onChangeColor({
-                        ...color,
-                        preset: p.id,
-                        ...p.values,
-                      })
-                    }
-                    className={`py-2 px-3 rounded-md border text-xs font-medium cursor-pointer ${
-                      color.preset === p.id
-                        ? 'border-[#F43F2C] bg-[#F43F2C]/12 text-white'
-                        : 'border-[#232A35] bg-[#141922] text-[#CBD5E1] hover:border-[#344052]'
-                    }`}
-                  >
-                    {p.name}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-3.5">
-              {(
-                [
-                  { key: 'sharpen', label: 'Enfoque nítido', min: 0, max: 1, step: 0.02, pct: true },
-                  { key: 'motionBlur', label: 'Desenfoque de movimiento', min: 0, max: 1, step: 0.02, pct: true },
-                  { key: 'impactPulse', label: 'Pulso en impacto', min: 0, max: 1, step: 0.02, pct: true },
-                  { key: 'contrast', label: 'Contraste', min: 0.6, max: 1.6, step: 0.02, pct: true },
-                  { key: 'saturation', label: 'Saturación', min: 0, max: 1.8, step: 0.02, pct: true },
-                  { key: 'vignette', label: 'Viñeta', min: 0, max: 1, step: 0.02, pct: true },
-                ] as const
-              ).map((s) => (
-                <div key={s.key} className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-[#CBD5E1]">{s.label}</span>
-                    <span className="font-mono text-[#94A3B8] tabular-nums">
-                      {Math.round(color[s.key] * 100)}%
+            {selectedSegment && (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-semibold text-[#F1F5F9]">
+                      Clip {selectedIndex + 1} · Solo este clip
                     </span>
+                    <p className="text-[11px] text-[#64748B] mt-0.5">
+                      Zoom, encuadre y color aplican únicamente al clip seleccionado.
+                    </p>
                   </div>
-                  <input
-                    type="range"
-                    min={s.min}
-                    max={s.max}
-                    step={s.step}
-                    value={color[s.key]}
-                    onChange={(e) =>
-                      onChangeColor({
-                        ...color,
-                        preset: s.key === 'contrast' || s.key === 'saturation' || s.key === 'vignette' ? 'custom' : color.preset,
-                        [s.key]: Number(e.target.value),
-                      })
-                    }
-                    className="studio-slider"
-                  />
                 </div>
-              ))}
-            </div>
+
+                <div className="flex flex-col gap-3">
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-[#CBD5E1]">Zoom</span>
+                      <span className="font-mono text-[#94A3B8] tabular-nums">
+                        {segAspect.zoom.toFixed(2)}×
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={1}
+                      max={2}
+                      step={0.02}
+                      value={segAspect.zoom}
+                      onChange={(e) =>
+                        onChangeSegmentAspect(selectedSegment.id, { zoom: Number(e.target.value) })
+                      }
+                      className="studio-slider accent-slider"
+                    />
+                  </div>
+
+                  {segAspect.zoom > 1.01 && (
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-[#CBD5E1]">Mover X</span>
+                          <span className="font-mono text-[#94A3B8] tabular-nums">
+                            {Math.round(segAspect.cropOffsetX * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-1}
+                          max={1}
+                          step={0.02}
+                          value={segAspect.cropOffsetX}
+                          onChange={(e) =>
+                            onChangeSegmentAspect(selectedSegment.id, {
+                              cropOffsetX: Number(e.target.value),
+                            })
+                          }
+                          className="studio-slider"
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-[#CBD5E1]">Mover Y</span>
+                          <span className="font-mono text-[#94A3B8] tabular-nums">
+                            {Math.round(segAspect.cropOffsetY * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-1}
+                          max={1}
+                          step={0.02}
+                          value={segAspect.cropOffsetY}
+                          onChange={(e) =>
+                            onChangeSegmentAspect(selectedSegment.id, {
+                              cropOffsetY: Number(e.target.value),
+                            })
+                          }
+                          className="studio-slider"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <span className="text-xs font-medium text-[#E2E8F0]">Color del clip</span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {COLOR_PRESETS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() =>
+                          onChangeSegmentColor(selectedSegment.id, {
+                            ...segColor,
+                            preset: p.id,
+                            ...p.values,
+                          })
+                        }
+                        className={`py-2 px-3 rounded-md border text-xs font-medium cursor-pointer ${
+                          segColor.preset === p.id
+                            ? 'border-[#F43F2C] bg-[#F43F2C]/12 text-white'
+                            : 'border-[#232A35] bg-[#141922] text-[#CBD5E1] hover:border-[#344052]'
+                        }`}
+                      >
+                        {p.name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-3.5">
+                  {(
+                    [
+                      { key: 'brightness', label: 'Brillo', min: -0.35, max: 0.35, step: 0.01 },
+                      { key: 'contrast', label: 'Contraste', min: 0.6, max: 1.6, step: 0.02 },
+                      { key: 'saturation', label: 'Saturación', min: 0, max: 1.8, step: 0.02 },
+                      { key: 'vignette', label: 'Viñeta', min: 0, max: 1, step: 0.02 },
+                      { key: 'sharpen', label: 'Enfoque nítido', min: 0, max: 1, step: 0.02 },
+                      { key: 'motionBlur', label: 'Desenfoque de movimiento', min: 0, max: 1, step: 0.02 },
+                      { key: 'impactPulse', label: 'Pulso en impacto', min: 0, max: 1, step: 0.02 },
+                    ] as const
+                  ).map((s) => (
+                    <div key={s.key} className="flex flex-col gap-1.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-[#CBD5E1]">{s.label}</span>
+                        <span className="font-mono text-[#94A3B8] tabular-nums">
+                          {s.key === 'brightness'
+                            ? `${segColor.brightness >= 0 ? '+' : ''}${Math.round(segColor.brightness * 100)}%`
+                            : `${Math.round(segColor[s.key] * 100)}%`}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={s.min}
+                        max={s.max}
+                        step={s.step}
+                        value={segColor[s.key]}
+                        onChange={(e) =>
+                          onChangeSegmentColor(selectedSegment.id, {
+                            ...segColor,
+                            preset:
+                              s.key === 'brightness' ||
+                              s.key === 'contrast' ||
+                              s.key === 'saturation' ||
+                              s.key === 'vignette'
+                                ? 'custom'
+                                : segColor.preset,
+                            [s.key]: Number(e.target.value),
+                          })
+                        }
+                        className="studio-slider"
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => onResetSegmentImage(selectedSegment.id)}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-md border border-[#2A3342] text-[11px] font-medium text-[#CBD5E1] hover:text-white hover:bg-[#1A212D] cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                    <span>Restablecer clip</span>
+                  </button>
+                  {segments.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => onCopyImageToAllSegments(selectedSegment.id)}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-md border border-[#2A3342] text-[11px] font-medium text-[#CBD5E1] hover:text-white hover:bg-[#1A212D] cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" aria-hidden="true" />
+                      <span>Copiar a todos</span>
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
           </>
         )}
 
         {tab === 'cortes' && (
           <div className="flex flex-col gap-2">
             <p className="text-[11px] leading-relaxed text-[#94A3B8]">
-              Al eliminar un clip se borra por completo y los clips que quedan se juntan
-              automáticamente. Puedes deshacer con <span className="font-mono text-[#E2E8F0]">Ctrl+Z</span>.
+              Usa las flechas (o arrastra en la línea de tiempo) para mover cualquier clip al
+              primero o al orden que quieras. Deshacer: <span className="font-mono text-[#E2E8F0]">Ctrl+Z</span>.
             </p>
             {segments.map((seg, idx) => {
               const selected = selectedSegment?.id === seg.id;
@@ -551,7 +655,7 @@ export function Inspector({
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-[#F1F5F9]">
-                      Clip {idx + 1}{' '}
+                      #{idx + 1}{' '}
                       <span
                         className={`font-mono font-normal ${
                           slow ? 'text-[#FF8575]' : 'text-[#94A3B8]'
@@ -560,21 +664,64 @@ export function Inspector({
                         · {seg.useCurve ? 'Curva' : `${seg.speed.toFixed(seg.speed % 1 === 0 ? 0 : 2)}×`}
                       </span>
                     </span>
-                    <button
-                      type="button"
-                      disabled={segments.length <= 1}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDeleteSegment(seg.id);
-                      }}
-                      title="Eliminar clip"
-                      className="text-[#94A3B8] hover:text-[#FF7766] disabled:text-[#3E4859] cursor-pointer disabled:cursor-not-allowed"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    </button>
+                    <div className="flex items-center gap-0.5">
+                      {segments.length > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onMoveSegment(idx, 0);
+                            }}
+                            title="Mover de primero"
+                            className="w-6 h-6 rounded flex items-center justify-center text-[#94A3B8] hover:text-white hover:bg-[#1F2734] disabled:text-[#3E4859] disabled:hover:bg-transparent cursor-pointer disabled:cursor-not-allowed"
+                          >
+                            <ChevronsUp className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onMoveSegment(idx, idx - 1);
+                            }}
+                            title="Subir posición"
+                            className="w-6 h-6 rounded flex items-center justify-center text-[#94A3B8] hover:text-white hover:bg-[#1F2734] disabled:text-[#3E4859] disabled:hover:bg-transparent cursor-pointer disabled:cursor-not-allowed"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === segments.length - 1}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onMoveSegment(idx, idx + 1);
+                            }}
+                            title="Bajar posición"
+                            className="w-6 h-6 rounded flex items-center justify-center text-[#94A3B8] hover:text-white hover:bg-[#1F2734] disabled:text-[#3E4859] disabled:hover:bg-transparent cursor-pointer disabled:cursor-not-allowed"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        disabled={segments.length <= 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteSegment(seg.id);
+                        }}
+                        title="Eliminar clip"
+                        className="w-6 h-6 rounded flex items-center justify-center text-[#94A3B8] hover:text-[#FF7766] hover:bg-[#1F2734] disabled:text-[#3E4859] disabled:hover:bg-transparent cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
                   </div>
                   <div className="mt-1 font-mono text-[11px] text-[#94A3B8] tabular-nums">
                     {formatTimecode(seg.start)} → {formatTimecode(seg.end)}
+                    {(seg.zoom ?? 1) > 1.01 ? ` · ${(seg.zoom ?? 1).toFixed(2)}× zoom` : ''}
                   </div>
                 </div>
               );
