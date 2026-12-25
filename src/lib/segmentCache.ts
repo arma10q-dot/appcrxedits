@@ -70,7 +70,7 @@ export async function buildSegmentPreviewCache(
   const actualCacheFps = totalOutFrames / Math.max(0.05, layout.outDuration);
 
   // Preview resolution tuned for crispness + fast hierarchical optical flow
-  const dims = computeAspectDimensions(clip.width, clip.height, aspect.mode, 'original');
+  const dims = computeAspectDimensions(clip.width, clip.height, aspect.mode, 'original', aspect.cropRect);
   const maxShort = 480;
   const shortSide = Math.min(dims.width, dims.height);
   const scale = shortSide > maxShort ? maxShort / shortSide : 1;
@@ -152,6 +152,7 @@ export async function buildSegmentPreviewCache(
 
   const hasFx =
     color.sharpen > 0.02 ||
+    (color.clarity ?? 0) > 0.02 ||
     Math.abs(color.contrast - 1) > 0.01 ||
     Math.abs(color.brightness) > 0.005 ||
     Math.abs(color.saturation - 1) > 0.01 ||

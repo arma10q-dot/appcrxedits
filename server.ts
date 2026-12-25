@@ -6,6 +6,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -63,6 +64,20 @@ interface VelocityPoint {
   speed: number;
 }
 
+interface ClipKeyframe {
+  id: string;
+  t: number;
+  zoom: number;
+  cropOffsetX: number;
+  cropOffsetY: number;
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  clarity: number;
+  vignette: number;
+  sharpen: number;
+}
+
 interface ClipSegment {
   id: string;
   start: number;
@@ -74,14 +89,63 @@ interface ClipSegment {
   cropOffsetX?: number;
   cropOffsetY?: number;
   color?: ColorSettings;
+  keyframes?: ClipKeyframe[];
+  serverSourceId?: string;
+}
+
+interface OverlayInput {
+  serverSourceId: string;
+  timelineStart: number;
+  srcStart: number;
+  srcEnd: number;
+  x: number;
+  y: number;
+  scale: number;
+  opacity: number;
+  volume: number;
+  muted: boolean;
+}
+
+interface AudioTrackInput {
+  serverSourceId: string;
+  timelineStart: number;
+  srcStart: number;
+  srcEnd: number;
+  volume: number;
+  muted: boolean;
+}
+
+interface CropRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
 }
 
 interface AspectSettings {
-  mode: 'original' | '9:16' | '16:9' | '1:1';
+  mode: 'original' | 'free' | '1:1' | '9:16' | '16:9' | '4:5' | '4:3' | '3:4' | '2:3';
   blurFill: boolean;
   cropOffsetX?: number;
   cropOffsetY?: number;
   zoom: number;
+  cropRect?: CropRect;
+}
+
+interface LightEffect {
+  id: string;
+  name?: string;
+  preset: 'sun';
+  type: 'point' | 'directional';
+  color: string;
+  intensity: number;
+  radius: number;
+  distance: number;
+  ambient: number;
+  brightness: number;
+  target: 'both' | 'subject' | 'background';
+  x: number;
+  y: number;
+  angle: number;
 }
 
 interface ColorSettings {
@@ -90,6 +154,9 @@ interface ColorSettings {
   saturation: number;
   vignette: number;
   sharpen: number;
+  clarity?: number;
+  ultraDetail?: number;
+  lights?: LightEffect[];
   motionBlur: number;
 }
 
@@ -100,11 +167,13 @@ interface RenderRequestBody {
   blendStyle?: 'seda' | 'nitida' | 'cine';
   flowQuality: 'fast' | 'balanced' | 'ultra';
   outFps: 30 | 60 | 120 | 240;
-  resolution: 'original' | '720p' | '1080p' | '1440p';
+  resolution: 'original' | '720p' | '1080p' | '1440p' | '2160p';
   bitrateMbps: number;
   aspect: AspectSettings;
   color: ColorSettings;
   includeAudio?: boolean;
+  overlays?: OverlayInput[];
+  audioTracks?: AudioTrackInput[];
   isPreview?: boolean;
   filenameBase?: string;
 }
@@ -127,6 +196,7 @@ interface SourceRecord {
   duration: number;
   detectedFps: number;
   hasAudio: boolean;
+  hasVideo: boolean;
   codec: string;
   createdAt: number;
 }
@@ -220,12 +290,20 @@ setInterval(() => {
   }
 }, 5 * 60 * 1000).unref();
 
+const ALLOWED_MEDIA_EXTS = new Set([
+  '.mp4', '.mov', '.webm', '.mkv', '.avi',
+  '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac',
+]);
+
+function pickSafeMediaExt(filename: string | undefined): string {
+  const ext = path.extname(filename || '').toLowerCase() || '.mp4';
+  return ALLOWED_MEDIA_EXTS.has(ext) ? ext : '.mp4';
+}
+
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, SOURCES_DIR),
   filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase() || '.mp4';
-    const safeExt = ['.mp4', '.mov', '.webm', '.mkv', '.avi'].includes(ext) ? ext : '.mp4';
-    cb(null, `${crypto.randomUUID()}${safeExt}`);
+    cb(null, `${crypto.randomUUID()}${pickSafeMediaExt(file.originalname)}`);
   },
 });
 
@@ -256,6 +334,7 @@ function probeVideo(filePath: string): Promise<{
   duration: number;
   detectedFps: number;
   hasAudio: boolean;
+  hasVideo: boolean;
   codec: string;
 }> {
   return new Promise((resolve, reject) => {
@@ -292,9 +371,23 @@ function probeVideo(filePath: string): Promise<{
         };
         const streams = json.streams || [];
         const vStream = streams.find((s) => s.codec_type === 'video');
-        const hasAudio = streams.some((s) => s.codec_type === 'audio');
+        const aStream = streams.find((s) => s.codec_type === 'audio');
+        const hasAudio = Boolean(aStream);
+        if (!vStream && !hasAudio) {
+          reject(new Error('El archivo no contiene pista de video ni audio.'));
+          return;
+        }
         if (!vStream) {
-          reject(new Error('El archivo no contiene pista de video.'));
+          const duration = Number(aStream?.duration) || Number(json.format?.duration) || 0;
+          resolve({
+            width: 0,
+            height: 0,
+            duration: Number.isFinite(duration) ? duration : 0,
+            detectedFps: 0,
+            hasAudio: true,
+            hasVideo: false,
+            codec: aStream?.codec_name || 'audio',
+          });
           return;
         }
         const avgFps = parseFraction(vStream.avg_frame_rate);
@@ -309,6 +402,7 @@ function probeVideo(filePath: string): Promise<{
           duration: Number.isFinite(duration) ? duration : 0,
           detectedFps: Math.round(rawFps * 100) / 100,
           hasAudio,
+          hasVideo: true,
           codec: vStream.codec_name || 'unknown',
         });
       } catch (err) {
@@ -318,21 +412,55 @@ function probeVideo(filePath: string): Promise<{
   });
 }
 
+function isFullCropRect(crop?: CropRect | null): boolean {
+  if (!crop) return true;
+  const x = Number(crop.x) || 0;
+  const y = Number(crop.y) || 0;
+  const w = Number.isFinite(Number(crop.w)) ? Number(crop.w) : 1;
+  const h = Number.isFinite(Number(crop.h)) ? Number(crop.h) : 1;
+  return x <= 0.004 && y <= 0.004 && w >= 0.992 && h >= 0.992;
+}
+
+function resolveCropPixels(srcW: number, srcH: number, crop?: CropRect | null) {
+  const safeW = Math.max(16, srcW);
+  const safeH = Math.max(16, srcH);
+  if (isFullCropRect(crop)) return null;
+  const wNorm = clamp(Number.isFinite(Number(crop?.w)) ? Number(crop?.w) : 1, 0.08, 1);
+  const hNorm = clamp(Number.isFinite(Number(crop?.h)) ? Number(crop?.h) : 1, 0.08, 1);
+  const xNorm = clamp(Number.isFinite(Number(crop?.x)) ? Number(crop?.x) : 0, 0, Math.max(0, 1 - wNorm));
+  const yNorm = clamp(Number.isFinite(Number(crop?.y)) ? Number(crop?.y) : 0, 0, Math.max(0, 1 - hNorm));
+  const cx = Math.max(0, Math.min(safeW - 16, Math.round((safeW * xNorm) / 2) * 2));
+  const cy = Math.max(0, Math.min(safeH - 16, Math.round((safeH * yNorm) / 2) * 2));
+  const cw = Math.max(16, Math.min(safeW - cx, Math.round((safeW * wNorm) / 2) * 2));
+  const ch = Math.max(16, Math.min(safeH - cy, Math.round((safeH * hNorm) / 2) * 2));
+  return { cx, cy, cw, ch };
+}
+
 function computeTargetDimensions(
   srcW: number,
   srcH: number,
   mode: AspectSettings['mode'],
-  resolution: RenderRequestBody['resolution']
+  resolution: RenderRequestBody['resolution'],
+  cropRect?: CropRect | null
 ): { width: number; height: number } {
-  let targetAspect = srcW / Math.max(1, srcH);
+  const cropPx = resolveCropPixels(srcW, srcH, cropRect);
+  const effW = cropPx ? cropPx.cw : Math.max(16, srcW);
+  const effH = cropPx ? cropPx.ch : Math.max(16, srcH);
+
+  let targetAspect = effW / Math.max(1, effH);
   if (mode === '9:16') targetAspect = 9 / 16;
   else if (mode === '16:9') targetAspect = 16 / 9;
   else if (mode === '1:1') targetAspect = 1;
+  else if (mode === '4:5') targetAspect = 4 / 5;
+  else if (mode === '4:3') targetAspect = 4 / 3;
+  else if (mode === '3:4') targetAspect = 3 / 4;
+  else if (mode === '2:3') targetAspect = 2 / 3;
 
-  let baseShort = Math.min(srcW, srcH);
+  let baseShort = Math.min(effW, effH);
   if (resolution === '720p') baseShort = 720;
   else if (resolution === '1080p') baseShort = 1080;
   else if (resolution === '1440p') baseShort = 1440;
+  else if (resolution === '2160p') baseShort = 2160;
 
   // Keep dimensions even for H.264 yuv420p, and snap near-standard widths/heights (e.g. 1918 -> 1920)
   let width: number;
@@ -349,7 +477,9 @@ function computeTargetDimensions(
   if (Math.abs(width - 1920) <= 4 && height === 1080) width = 1920;
   if (Math.abs(width - 1280) <= 4 && height === 720) width = 1280;
   if (Math.abs(width - 2560) <= 4 && height === 1440) width = 2560;
+  if (Math.abs(width - 3840) <= 4 && height === 2160) width = 3840;
   if (Math.abs(height - 1920) <= 4 && width === 1080) height = 1920;
+  if (Math.abs(height - 3840) <= 4 && width === 2160) height = 3840;
   return { width, height };
 }
 
@@ -357,8 +487,8 @@ function evaluateCurve(points: VelocityPoint[], tRaw: number): number {
   if (points.length === 0) return 1;
   const sorted = [...points].sort((a, b) => a.t - b.t);
   const t = clamp(tRaw, 0, 1);
-  if (t <= sorted[0].t) return clamp(sorted[0].speed, 0.05, 4);
-  if (t >= sorted[sorted.length - 1].t) return clamp(sorted[sorted.length - 1].speed, 0.05, 4);
+  if (t <= sorted[0].t) return clamp(sorted[0].speed, 0.01, 4);
+  if (t >= sorted[sorted.length - 1].t) return clamp(sorted[sorted.length - 1].speed, 0.01, 4);
 
   let idx = 0;
   for (let i = 0; i < sorted.length - 1; i++) {
@@ -372,7 +502,7 @@ function evaluateCurve(points: VelocityPoint[], tRaw: number): number {
   const u = (t - p1.t) / Math.max(1e-6, p2.t - p1.t);
   // Smoothstep curve for natural ramp transitions without overshoot
   const s = u * u * (3 - 2 * u);
-  return clamp(p1.speed + (p2.speed - p1.speed) * s, 0.05, 4);
+  return clamp(p1.speed + (p2.speed - p1.speed) * s, 0.01, 4);
 }
 
 interface SubSlice {
@@ -384,62 +514,351 @@ interface SubSlice {
   cropOffsetX: number;
   cropOffsetY: number;
   color: ColorSettings;
+  source: SourceRecord;
+}
+
+function evaluateKeyframesServer(
+  keyframes: ClipKeyframe[] | undefined,
+  normT: number
+): Omit<ClipKeyframe, 'id' | 't'> | null {
+  if (!keyframes || keyframes.length === 0) return null;
+  const sorted = [...keyframes].sort((a, b) => a.t - b.t);
+  const t = clamp(normT, 0, 1);
+  const pick = (k: ClipKeyframe) => ({
+    zoom: clamp(Number.isFinite(Number(k.zoom)) ? Number(k.zoom) : 1, 1, 2),
+    cropOffsetX: clamp(Number.isFinite(Number(k.cropOffsetX)) ? Number(k.cropOffsetX) : 0, -1, 1),
+    cropOffsetY: clamp(Number.isFinite(Number(k.cropOffsetY)) ? Number(k.cropOffsetY) : 0, -1, 1),
+    brightness: clamp(Number.isFinite(Number(k.brightness)) ? Number(k.brightness) : 0, -0.35, 0.35),
+    contrast: clamp(Number.isFinite(Number(k.contrast)) ? Number(k.contrast) : 1, 0.6, 1.6),
+    saturation: clamp(Number.isFinite(Number(k.saturation)) ? Number(k.saturation) : 1, 0, 1.8),
+    clarity: clamp(Number.isFinite(Number(k.clarity)) ? Number(k.clarity) : 0, 0, 1),
+    vignette: clamp(Number.isFinite(Number(k.vignette)) ? Number(k.vignette) : 0, 0, 1),
+    sharpen: clamp(Number.isFinite(Number(k.sharpen)) ? Number(k.sharpen) : 0, 0, 1),
+  });
+  if (sorted.length === 1 || t <= sorted[0].t) return pick(sorted[0]);
+  if (t >= sorted[sorted.length - 1].t) return pick(sorted[sorted.length - 1]);
+  let idx = 0;
+  for (let i = 0; i < sorted.length - 1; i++) {
+    if (t >= sorted[i].t && t <= sorted[i + 1].t) {
+      idx = i;
+      break;
+    }
+  }
+  const a = pick(sorted[idx]);
+  const b = pick(sorted[idx + 1]);
+  const span = Math.max(1e-5, sorted[idx + 1].t - sorted[idx].t);
+  const u = clamp((t - sorted[idx].t) / span, 0, 1);
+  const s = u * u * (3 - 2 * u);
+  const lerp = (x: number, y: number) => x + (y - x) * s;
+  return {
+    zoom: lerp(a.zoom, b.zoom),
+    cropOffsetX: lerp(a.cropOffsetX, b.cropOffsetX),
+    cropOffsetY: lerp(a.cropOffsetY, b.cropOffsetY),
+    brightness: lerp(a.brightness, b.brightness),
+    contrast: lerp(a.contrast, b.contrast),
+    saturation: lerp(a.saturation, b.saturation),
+    clarity: lerp(a.clarity, b.clarity),
+    vignette: lerp(a.vignette, b.vignette),
+    sharpen: lerp(a.sharpen, b.sharpen),
+  };
 }
 
 /**
  * Expands user segments into crisp constant-speed slices carrying each segment's
- * own zoom, crop offset, and color adjustments.
+ * own source video, zoom, crop offset, color adjustments, and animated keyframes.
  */
 function expandSegmentsToSlices(
   segments: ClipSegment[],
-  srcDuration: number,
+  primarySrc: SourceRecord,
   defaultAspect: AspectSettings,
   defaultColor: ColorSettings
 ): SubSlice[] {
   const slices: SubSlice[] = [];
   for (const seg of segments) {
+    const segSrc = (seg.serverSourceId ? sources.get(seg.serverSourceId) : primarySrc) || primarySrc;
+    if (!segSrc.hasVideo) continue;
+    const srcDuration = segSrc.duration;
     const start = clamp(Number(seg.start) || 0, 0, Math.max(0, srcDuration - 0.02));
     const end = clamp(Number(seg.end) || srcDuration, start + 0.02, srcDuration);
     const dur = end - start;
-    const zoom = clamp(Number(seg.zoom ?? defaultAspect.zoom ?? 1), 1, 2);
-    const cropOffsetX = clamp(Number(seg.cropOffsetX ?? defaultAspect.cropOffsetX ?? 0), -1, 1);
-    const cropOffsetY = clamp(Number(seg.cropOffsetY ?? defaultAspect.cropOffsetY ?? 0), -1, 1);
-    const color: ColorSettings = {
+    const baseZoom = clamp(Number(seg.zoom ?? defaultAspect.zoom ?? 1), 1, 2);
+    const baseOffsetX = clamp(Number(seg.cropOffsetX ?? defaultAspect.cropOffsetX ?? 0), -1, 1);
+    const baseOffsetY = clamp(Number(seg.cropOffsetY ?? defaultAspect.cropOffsetY ?? 0), -1, 1);
+    const rawLights = Array.isArray(seg.color?.lights)
+      ? seg.color!.lights
+      : Array.isArray(defaultColor.lights)
+        ? defaultColor.lights
+        : [];
+    const baseColor: ColorSettings = {
       brightness: Number(seg.color?.brightness ?? defaultColor.brightness ?? 0),
       contrast: Number(seg.color?.contrast ?? defaultColor.contrast ?? 1),
       saturation: Number(seg.color?.saturation ?? defaultColor.saturation ?? 1),
       vignette: Number(seg.color?.vignette ?? defaultColor.vignette ?? 0),
       sharpen: Number(seg.color?.sharpen ?? defaultColor.sharpen ?? 0),
+      clarity: Number(seg.color?.clarity ?? defaultColor.clarity ?? 0),
+      ultraDetail: Number(seg.color?.ultraDetail ?? defaultColor.ultraDetail ?? 0),
+      lights: rawLights.map((l) => ({ ...l })),
       motionBlur: Number(seg.color?.motionBlur ?? defaultColor.motionBlur ?? 0),
     };
 
-    if (!seg.useCurve || !seg.curvePoints || seg.curvePoints.length < 2) {
-      const speed = clamp(Number(seg.speed) || 1, 0.05, 4);
-      slices.push({ start, end, speed, outDuration: dur / speed, zoom, cropOffsetX, cropOffsetY, color });
+    const hasCurve = Boolean(seg.useCurve && seg.curvePoints && seg.curvePoints.length >= 2);
+    const hasKeyframes = Boolean(Array.isArray(seg.keyframes) && seg.keyframes.length >= 2);
+    const singleKf = !hasKeyframes && seg.keyframes?.length === 1
+      ? evaluateKeyframesServer(seg.keyframes, 0)
+      : null;
+
+    if (!hasCurve && !hasKeyframes) {
+      const speed = clamp(Number(seg.speed) || 1, 0.01, 4);
+      const color: ColorSettings = singleKf
+        ? {
+            ...baseColor,
+            brightness: singleKf.brightness,
+            contrast: singleKf.contrast,
+            saturation: singleKf.saturation,
+            clarity: singleKf.clarity,
+            vignette: singleKf.vignette,
+            sharpen: singleKf.sharpen,
+          }
+        : baseColor;
+      slices.push({
+        start,
+        end,
+        speed,
+        outDuration: dur / speed,
+        zoom: singleKf ? singleKf.zoom : baseZoom,
+        cropOffsetX: singleKf ? singleKf.cropOffsetX : baseOffsetX,
+        cropOffsetY: singleKf ? singleKf.cropOffsetY : baseOffsetY,
+        color,
+        source: segSrc,
+      });
       continue;
     }
 
-    // Divide curve clip into smooth sub-slices (~0.25s each, 4..10 slices)
-    const count = Math.max(4, Math.min(10, Math.round(dur / 0.25)));
+    // Divide curve / keyframed clip into smooth sub-slices (max 16 per segment)
+    const count = hasKeyframes
+      ? Math.max(6, Math.min(16, Math.round(dur / 0.16)))
+      : Math.max(4, Math.min(10, Math.round(dur / 0.25)));
     const dt = dur / count;
     for (let i = 0; i < count; i++) {
       const s0 = start + i * dt;
       const s1 = i === count - 1 ? end : start + (i + 1) * dt;
       const midT = (i + 0.5) / count;
-      const speed = evaluateCurve(seg.curvePoints, midT);
+      const speed = hasCurve
+        ? evaluateCurve(seg.curvePoints, midT)
+        : clamp(Number(seg.speed) || 1, 0.01, 4);
+      const kf = hasKeyframes ? evaluateKeyframesServer(seg.keyframes, midT) : null;
+      const color: ColorSettings = kf
+        ? {
+            ...baseColor,
+            brightness: kf.brightness,
+            contrast: kf.contrast,
+            saturation: kf.saturation,
+            clarity: kf.clarity,
+            vignette: kf.vignette,
+            sharpen: kf.sharpen,
+          }
+        : baseColor;
       slices.push({
         start: s0,
         end: s1,
         speed,
         outDuration: (s1 - s0) / speed,
-        zoom,
-        cropOffsetX,
-        cropOffsetY,
+        zoom: kf ? kf.zoom : baseZoom,
+        cropOffsetX: kf ? kf.cropOffsetX : baseOffsetX,
+        cropOffsetY: kf ? kf.cropOffsetY : baseOffsetY,
         color,
+        source: segSrc,
       });
     }
   }
   return slices;
+}
+
+// Pure-Node PNG encoder & lighting overlay generator (zero external dependencies)
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+function encodeRgbPng(width: number, height: number, rgb: Uint8Array): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // color type RGB (smaller & faster for screen blend)
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const rowSize = width * 3;
+  const raw = Buffer.alloc((rowSize + 1) * height);
+  for (let y = 0; y < height; y++) {
+    raw[y * (rowSize + 1)] = 0; // filter None
+    const srcOff = y * rowSize;
+    const dstOff = y * (rowSize + 1) + 1;
+    Buffer.from(rgb.buffer, rgb.byteOffset + srcOff, rowSize).copy(raw, dstOff);
+  }
+  const idat = zlib.deflateSync(raw, { level: 3 });
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  return Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', idat), pngChunk('IEND', Buffer.alloc(0))]);
+}
+
+function parseHexRgbServer(hex: string): [number, number, number] {
+  const clean = (hex || '#FFFFFF').trim().replace('#', '');
+  if (clean.length === 3) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) return [r, g, b];
+  }
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) return [r, g, b];
+  }
+  return [255, 255, 255];
+}
+
+async function generateLightOverlayPng(
+  targetW: number,
+  targetH: number,
+  lights: LightEffect[],
+  outPath: string
+): Promise<boolean> {
+  if (!lights || lights.length === 0) return false;
+  const maxSide = 480;
+  const ratio = Math.max(1, targetW) / Math.max(1, targetH);
+  const w = ratio >= 1 ? maxSide : Math.max(64, Math.round((maxSide * ratio) / 2) * 2);
+  const h = ratio >= 1 ? Math.max(64, Math.round((maxSide / ratio) / 2) * 2) : maxSide;
+  const out = new Uint8Array(w * h * 3);
+
+  const maxDim = Math.max(w, h);
+  const halfW = w * 0.5;
+  const halfH = h * 0.5;
+  const invDiag = 1 / Math.max(1, Math.hypot(halfW, halfH));
+  const c01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+  const s01 = (v: unknown, fb: number) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? c01(n) : fb;
+  };
+
+  for (const light of lights) {
+    if (!light) continue;
+    const intensity = s01(light.intensity, 0.5);
+    const brightness = s01(light.brightness, 0.6);
+    const ambient = s01(light.ambient, 0.35);
+    if (intensity <= 0.005 && ambient <= 0.005) continue;
+
+    const [lr, lg, lb] = parseHexRgbServer(light.color);
+    const lx = s01(light.x, 0.25) * w;
+    const ly = s01(light.y, 0.25) * h;
+    const radVal = s01(light.radius, 0.55);
+    const distVal = s01(light.distance, 0.7);
+    const radPx = Math.max(0.12, 0.14 + radVal * 0.85) * maxDim;
+    const distPx = Math.max(0.22, 0.28 + distVal * 1.15) * maxDim;
+    const angleNum = Number(light.angle);
+    const radAngle = ((Number.isFinite(angleNum) ? angleNum : 45) * Math.PI) / 180;
+    const dirX = Math.cos(radAngle);
+    const dirY = Math.sin(radAngle);
+    const isDirectional = light.type === 'directional';
+    const target = light.target || 'both';
+
+    const mainGain = (0.28 + intensity * 0.72) * (0.45 + brightness * 0.65);
+    const ambientGain = ambient * (0.08 + intensity * 0.16);
+    const spreadRad = 0.32 + radVal * 0.52;
+    const invRadSq = 1 / (radPx * radPx);
+
+    for (let y = 0; y < h; y++) {
+      const dy = y - ly;
+      const nyC = (y - halfH) * invDiag;
+      const rowOff = y * w * 3;
+      for (let x = 0; x < w; x++) {
+        const dx = x - lx;
+        const dSq = dx * dx + dy * dy;
+
+        let targetW = 1.0;
+        if (target !== 'both') {
+          const nxC = (x - halfW) * invDiag;
+          const centerDist = Math.sqrt(nxC * nxC + nyC * nyC);
+          targetW =
+            target === 'subject'
+              ? c01(1.15 - centerDist * 1.15)
+              : c01(0.18 + centerDist * 1.05);
+        }
+
+        let e = 0;
+        if (!isDirectional) {
+          const glow = Math.exp(-dSq * invRadSq * 2.1);
+          const core = Math.exp(-dSq * invRadSq * 10.5) * (0.35 + brightness * 0.65);
+          const theta = Math.atan2(dy, dx);
+          const sunRays = 0.86 + 0.14 * Math.sin(theta * 9 + radAngle);
+          e = (glow * 0.88 * sunRays + core * 0.82) * mainGain;
+        } else {
+          const along = dx * dirX + dy * dirY;
+          const perp = -dx * dirY + dy * dirX;
+          const originGlow = Math.exp(-dSq * invRadSq * 5.2) * (0.45 + brightness * 0.45);
+          let shaft = 0;
+          if (along > -radPx * 0.28) {
+            const forward = Math.max(0, along + radPx * 0.28);
+            const coneW = radPx * 0.18 + forward * Math.tan(spreadRad);
+            const acrossNorm = Math.abs(perp) / Math.max(1, coneW);
+            const lateralFalloff = Math.exp(-acrossNorm * acrossNorm * 1.75);
+            const lenNorm = forward / distPx;
+            const axialFalloff = Math.exp(-lenNorm * lenNorm * 1.45);
+            const rayCoord = perp / Math.max(18, forward * 0.25 + radPx * 0.32);
+            const rayMod = 0.62 + 0.38 * Math.pow(0.5 + 0.5 * Math.sin(rayCoord * 2.4 + 0.8), 1.6);
+            shaft = lateralFalloff * axialFalloff * rayMod * 1.05;
+          }
+          e = (originGlow + shaft) * mainGain;
+        }
+
+        const total = (e + ambientGain) * targetW;
+        if (total <= 0.002) continue;
+
+        const idx = rowOff + x * 3;
+        const whiteLift = brightness > 0.35 && e > 0.45 ? c01((e - 0.45) * brightness * 0.45) : 0;
+        const sr = (lr + (255 - lr) * whiteLift) * total;
+        const sg = (lg + (255 - lg) * whiteLift) * total;
+        const sb = (lb + (255 - lb) * whiteLift) * total;
+
+        const nr = 255 - ((255 - out[idx]) * (255 - Math.min(255, sr))) / 255;
+        const ng = 255 - ((255 - out[idx + 1]) * (255 - Math.min(255, sg))) / 255;
+        const nb = 255 - ((255 - out[idx + 2]) * (255 - Math.min(255, sb))) / 255;
+        out[idx] = nr > 255 ? 255 : nr | 0;
+        out[idx + 1] = ng > 255 ? 255 : ng | 0;
+        out[idx + 2] = nb > 255 ? 255 : nb | 0;
+      }
+    }
+  }
+
+  await fsp.writeFile(outPath, encodeRgbPng(w, h, out));
+  return true;
 }
 
 function buildScaleFilter(
@@ -461,12 +880,24 @@ function buildScaleFilter(
 
 function buildColorFilter(color: ColorSettings, skipTmix: boolean): string {
   const parts: string[] = [];
+  const clarity = clamp(color.clarity ?? 0, 0, 1);
+  const ultraDetail = clamp(color.ultraDetail ?? 0, 0, 1);
   if (!skipTmix && color.motionBlur > 0.08) {
     const wCenter = (1 + (1 - clamp(color.motionBlur, 0, 1)) * 3).toFixed(2);
     parts.push(`tmix=frames=3:weights='1 ${wCenter} 1'`);
   }
-  if (color.sharpen > 0.02) {
-    const amt = clamp(color.sharpen * 1.4, 0.1, 1.5).toFixed(2);
+  // Remove compression blocking/mosquito noise BEFORE sharpening so zoom reveals clean textures instead of blocks!
+  if (ultraDetail > 0.04) {
+    const lumaS = (0.8 + ultraDetail * 1.6).toFixed(2);
+    const chromaS = (0.9 + ultraDetail * 1.8).toFixed(2);
+    const lumaT = (1.0 + ultraDetail * 2.2).toFixed(2);
+    const chromaT = (1.1 + ultraDetail * 2.4).toFixed(2);
+    parts.push(`hqdn3d=${lumaS}:${chromaS}:${lumaT}:${chromaT}`);
+    // Contrast Adaptive Sharpening (CAS) brings out razor micro-detail without ugly ringing halos
+    parts.push(`cas=strength=${clamp(0.2 + ultraDetail * 0.72, 0, 1).toFixed(2)}`);
+  }
+  if (color.sharpen > 0.02 || clarity > 0.02) {
+    const amt = clamp(color.sharpen * 1.4 + clarity * 0.55, 0.1, 2.0).toFixed(2);
     parts.push(`unsharp=5:5:${amt}:5:5:0.0`);
   }
   const eqParts: string[] = [];
@@ -480,6 +911,11 @@ function buildColorFilter(color: ColorSettings, skipTmix: boolean): string {
     eqParts.push(`saturation=${clamp(color.saturation, 0, 2.0).toFixed(3)}`);
   }
   if (eqParts.length > 0) parts.push(`eq=${eqParts.join(':')}`);
+  if (clarity > 0.02) {
+    const y1 = clamp(0.25 - clarity * 0.065, 0.12, 0.25).toFixed(3);
+    const y2 = clamp(0.75 + clarity * 0.075, 0.75, 0.88).toFixed(3);
+    parts.push(`curves=all='0/0 0.25/${y1} 0.5/0.5 0.75/${y2} 1/1'`);
+  }
   if (color.vignette > 0.02) {
     const angle = (0.3 + clamp(color.vignette, 0, 1) * 0.75).toFixed(3);
     parts.push(`vignette=angle=${angle}`);
@@ -516,7 +952,10 @@ function buildMotionFilter(
     return `framerate=fps=${outFps}:interp_start=0:interp_end=255:scene=100,unsharp=5:5:0.42:5:5:0.0`;
   }
 
-  // Optional optical flow mode
+  // Optional optical flow mode (use fast frame blend on ultra-slow preview < 0.08x so it stays snappy)
+  if (isPreview && speed < 0.08) {
+    return `framerate=fps=${outFps}:interp_start=0:interp_end=255:scene=100,unsharp=5:5:0.4:5:5:0.0`;
+  }
   if (isPreview || quality === 'fast') {
     return `minterpolate=fps=${outFps}:mi_mode=mci:mc_mode=obmc:me_mode=bilat:vsbmc=0:mb_size=16:search_param=16:scd=none`;
   }
@@ -576,7 +1015,8 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
     src.width,
     src.height,
     body.aspect.mode,
-    resolution
+    resolution,
+    body.aspect.cropRect
   );
 
   // Fast preview cap: keeps preview crisp and responsive even on 1440p 120/240fps BlueStacks clips
@@ -585,24 +1025,38 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
   const finalW = Math.max(64, Math.round(targetW / 2) * 2);
   const finalH = Math.max(64, Math.round(targetH / 2) * 2);
 
-  // Use smooth quality-targeted VBR instead of rigid CBR so 1080p/1440p 120/240 FPS plays smoothly everywhere
-  const preset = isPreview ? 'ultrafast' : 'veryfast';
-  const reqBitrate = Math.max(4, Math.min(80, body.bitrateMbps || 32));
-  const exportCrf = reqBitrate >= 45 ? '15' : reqBitrate >= 28 ? '17' : '19';
-  const maxRateStr = `${Math.min(80, Math.round(reqBitrate * 1.8))}M`;
+  // Preserve full megapixels with tuned CRF & headroom; avoid OOM on 4K 240 FPS
+  const maxDim = Math.max(finalW, finalH);
+  const isHeavyEncode = !isPreview && (maxDim >= 1900 || outFps >= 120);
+  const isUltraHeavyEncode = !isPreview && maxDim >= 1900 && outFps >= 120;
+  const preset = isPreview ? 'ultrafast' : isUltraHeavyEncode ? 'superfast' : 'veryfast';
+  const exportThreads = String(Math.max(1, Math.min(maxDim >= 1900 ? 2 : 3, os.cpus().length)));
+  const reqBitrate = Math.max(4, Math.min(100, body.bitrateMbps || 32));
+  const exportCrf =
+    reqBitrate >= 70 ? '12' : reqBitrate >= 45 ? '14' : reqBitrate >= 28 ? '16' : '18';
+  const maxRateStr =
+    reqBitrate >= 70 ? '160M' : `${Math.min(120, Math.round(reqBitrate * 1.8))}M`;
 
-  const slices = expandSegmentsToSlices(body.segments, src.duration, body.aspect, body.color);
+  const slices = expandSegmentsToSlices(body.segments, src, body.aspect, body.color);
   if (slices.length === 0) {
     throw new Error('No hay clips para renderizar.');
   }
 
   const totalOutDuration = slices.reduce((a, s) => a + s.outDuration, 0);
+  const maxAllowedDuration = isPreview ? 180 : 600;
+  if (!Number.isFinite(totalOutDuration) || totalOutDuration > maxAllowedDuration) {
+    throw new Error(
+      isPreview
+        ? 'El tramo a 0.01×–0.05× es demasiado largo para vista previa (máx. 3 min). Recórtalo un poco.'
+        : 'La duración final supera los 10 minutos. Recorta el tramo en velocidades 0.01×–0.05×.'
+    );
+  }
   const sliceProgressUs = new Array<number>(slices.length).fill(0);
   const startWall = Date.now();
 
   const updateJobProgress = (phase: string) => {
     const doneSec = sliceProgressUs.reduce((a, v) => a + v / 1_000_000, 0);
-    const pct = Math.min(94, Math.max(2, Math.round((doneSec / Math.max(0.1, totalOutDuration)) * 92) + 2));
+    const pct = Math.min(88, Math.max(2, Math.round((doneSec / Math.max(0.1, totalOutDuration)) * 86) + 2));
     const elapsedSec = (Date.now() - startWall) / 1000;
     const rate = doneSec / Math.max(0.2, elapsedSec);
     const eta = rate > 0.01 ? Math.max(1, Math.round((totalOutDuration - doneSec) / rate)) : null;
@@ -622,21 +1076,93 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
   const jobDir = path.join(JOBS_DIR, job.id);
   await fsp.mkdir(jobDir, { recursive: true });
 
-  const useBlurFill =
-    body.aspect.mode !== 'original' &&
-    body.aspect.blurFill &&
-    Math.abs(src.width / src.height - finalW / finalH) > 0.08;
+  // Resolve valid overlays & extra audio tracks
+  const resolvedOverlays = (body.overlays || [])
+    .map((ov) => {
+      const ovSrc = sources.get(ov.serverSourceId);
+      if (!ovSrc) return null;
+      const srcStart = clamp(Number(ov.srcStart) || 0, 0, Math.max(0, ovSrc.duration - 0.02));
+      const srcEnd = clamp(Number(ov.srcEnd) || ovSrc.duration, srcStart + 0.02, ovSrc.duration);
+      const timelineStart = clamp(Number(ov.timelineStart) || 0, 0, Math.max(0, totalOutDuration - 0.02));
+      const dur = Math.min(srcEnd - srcStart, totalOutDuration - timelineStart);
+      if (dur <= 0.02) return null;
+      const scale = clamp(Number(ov.scale) || 0.35, 0.08, 2.5);
+      const ovW = ovSrc.hasVideo ? Math.max(16, Math.round((finalW * scale) / 2) * 2) : 0;
+      const ovH = ovSrc.hasVideo
+        ? Math.max(16, Math.round((ovW * (ovSrc.height / Math.max(1, ovSrc.width))) / 2) * 2)
+        : 0;
+      const x = Number.isFinite(Number(ov.x)) ? Number(ov.x) : 0.5;
+      const y = Number.isFinite(Number(ov.y)) ? Number(ov.y) : 0.5;
+      const ovX = Math.round(x * finalW - ovW / 2);
+      const ovY = Math.round(y * finalH - ovH / 2);
+      const opacity = clamp(Number(ov.opacity) ?? 1, 0, 1);
+      const isVisible =
+        ovSrc.hasVideo &&
+        opacity > 0.02 &&
+        ovX + ovW > 0 &&
+        ovX < finalW &&
+        ovY + ovH > 0 &&
+        ovY < finalH;
+      return {
+        src: ovSrc,
+        timelineStart,
+        timelineEnd: timelineStart + dur,
+        srcStart,
+        srcEnd: srcStart + dur,
+        dur,
+        ovW,
+        ovH,
+        ovX,
+        ovY,
+        opacity,
+        volume: clamp(Number(ov.volume) ?? 1, 0, 2),
+        muted: Boolean(ov.muted),
+        isVisible,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+  const resolvedAudioTracks = (body.audioTracks || [])
+    .map((at) => {
+      const atSrc = sources.get(at.serverSourceId);
+      if (!atSrc || !atSrc.hasAudio) return null;
+      const srcStart = clamp(Number(at.srcStart) || 0, 0, Math.max(0, atSrc.duration - 0.02));
+      const srcEnd = clamp(Number(at.srcEnd) || atSrc.duration, srcStart + 0.02, atSrc.duration);
+      const timelineStart = clamp(Number(at.timelineStart) || 0, 0, Math.max(0, totalOutDuration - 0.02));
+      const dur = Math.min(srcEnd - srcStart, totalOutDuration - timelineStart);
+      if (dur <= 0.02) return null;
+      return {
+        src: atSrc,
+        timelineStart,
+        srcStart,
+        srcEnd: srcStart + dur,
+        dur,
+        volume: clamp(Number(at.volume) ?? 1, 0, 2),
+        muted: Boolean(at.muted),
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => Boolean(x && !x.muted && x.volume > 0.005));
+
+  const visibleOverlays = resolvedOverlays.filter((o) => o.isVisible);
+  const audibleOverlays = resolvedOverlays.filter(
+    (o) => o.src.hasAudio && !o.muted && o.volume > 0.005
+  );
 
   // Encode video-only MPEG-TS slices (exact 90kHz timescale, zero B-frame DTS glitches)
-  // and sample-accurate PCM WAV audio slices, then mux ONCE into a rock-solid MP4.
+  // and sample-accurate PCM WAV audio slices, then composite overlays & mix audio into a rock-solid MP4.
   const slicePaths: string[] = new Array(slices.length);
   const audioSlicePaths: string[] = new Array(slices.length);
-  const keepAudio = Boolean(body.includeAudio && !isPreview && src.hasAudio);
-  const maxDim = Math.max(finalW, finalH);
-  const h264Level = isPreview ? '4.2' : outFps >= 200 || maxDim > 1920 ? '5.2' : outFps >= 95 ? '5.1' : '4.2';
+  const hasAnyMainAudio = slices.some((s) => s.source.hasAudio);
+  const keepMainAudio = Boolean(body.includeAudio && !isPreview && hasAnyMainAudio);
+  // Only cap H.264 level for <=1080p 120 FPS; omit for 4K/240 FPS so libx264 auto-picks valid Level 6.0/6.1/6.2
+  const levelArgs: string[] = isPreview
+    ? ['-level:v', '4.2']
+    : maxDim <= 1920 && outFps <= 120
+      ? ['-level:v', outFps >= 95 ? '5.1' : '4.2']
+      : [];
 
-  // Render slices in parallel (up to 3 concurrent ffmpeg processes)
-  const concurrency = Math.min(3, slices.length);
+  // Run 1 encoder at a time for heavy 1080p+ / 120+ FPS renders to prevent OOM crashes in 4 GB containers
+  const concurrency = isHeavyEncode ? 1 : Math.min(2, slices.length);
   let cursor = 0;
 
   const renderSliceWorker = async () => {
@@ -644,6 +1170,7 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
       if (job.status === 'cancelled') return;
       const idx = cursor++;
       const sl = slices[idx];
+      const slSrc = sl.source;
       const outPath = path.join(jobDir, `slice_${String(idx).padStart(3, '0')}.ts`);
       slicePaths[idx] = outPath;
 
@@ -654,46 +1181,89 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
         body.flowQuality,
         outFps,
         sl.speed,
-        src.detectedFps,
+        slSrc.detectedFps,
         isPreview
       );
       const alreadyHasTmix = motionFilter.includes('tmix=');
       const colorFilter = buildColorFilter(sl.color, alreadyHasTmix);
       const scaleSimple = buildScaleFilter(finalW, finalH, sl.zoom, sl.cropOffsetX, sl.cropOffsetY);
 
+      const cropPx = resolveCropPixels(slSrc.width, slSrc.height, body.aspect.cropRect);
+      const preCropFilter = cropPx ? `crop=${cropPx.cw}:${cropPx.ch}:${cropPx.cx}:${cropPx.cy}` : '';
+      const effSrcW = cropPx ? cropPx.cw : slSrc.width;
+      const effSrcH = cropPx ? cropPx.ch : slSrc.height;
+
+      const useBlurFill =
+        body.aspect.mode !== 'original' &&
+        body.aspect.mode !== 'free' &&
+        body.aspect.blurFill &&
+        Math.abs(effSrcW / Math.max(1, effSrcH) - finalW / finalH) > 0.08;
+
       // Pad input read slightly so `framerate` / `minterpolate` ALWAYS has the real next source frame
       // to interpolate against (eliminating frozen tail frames & stutter across curve slices!), then
       // trim strictly to the exact output duration.
-      const baseTailPad = Math.min(0.25, Math.max(0.06, 3 / Math.max(15, src.detectedFps)));
-      const availableAfter = Math.max(0, src.duration - sl.end);
+      const baseTailPad = Math.min(0.25, Math.max(0.06, 3 / Math.max(15, slSrc.detectedFps)));
+      const availableAfter = Math.max(0, slSrc.duration - sl.end);
       const inputDur = (sl.end - sl.start) + Math.min(baseTailPad, availableAfter);
 
-      const postFilters = [
-        ...(isPreview && body.engine === 'optical_flow' && sl.speed < 0.99 && src.detectedFps > 65 ? ['fps=60'] : []),
+      // Optional per-slice lighting PNG generated cleanly in pure Node and screen-blended in RGB (gbrp)
+      const lightPngPath = path.join(jobDir, `light_${String(idx).padStart(3, '0')}.png`);
+      const hasLights = await generateLightOverlayPng(
+        finalW,
+        finalH,
+        sl.color.lights ?? [],
+        lightPngPath
+      );
+
+      const postFiltersCore = [
+        ...(isPreview && body.engine === 'optical_flow' && sl.speed < 0.99 && slSrc.detectedFps > 65 ? ['fps=60'] : []),
         `setpts=${ptsMult}*(PTS-STARTPTS)`,
         'format=yuv420p',
         motionFilter,
         `trim=duration=${sl.outDuration.toFixed(5)}`,
         'setpts=PTS-STARTPTS',
         ...(colorFilter ? [colorFilter] : []),
-        'format=yuv420p',
-        'setsar=1',
       ].join(',');
 
-      // Build exact filter_complex so blur-fill vertical 9:16 works seamlessly with per-clip zoom too
+      let extraInputs: string[] = [];
       let filterArgs: string[];
-      if (useBlurFill) {
+      if (hasLights) {
+        extraInputs = ['-loop', '1', '-i', lightPngPath];
+        if (useBlurFill) {
+          const fgScale = sl.zoom > 1.01
+            ? `scale=${Math.round((finalW * sl.zoom) / 2) * 2}:${Math.round((finalH * sl.zoom) / 2) * 2}:force_original_aspect_ratio=decrease:flags=lanczos`
+            : `scale=${finalW}:${finalH}:force_original_aspect_ratio=decrease:flags=lanczos`;
+          const prePrefix = preCropFilter ? `${preCropFilter},` : '';
+          const fc =
+            `[0:v]${prePrefix}split=2[bg][fg];` +
+            `[bg]scale=${finalW}:${finalH}:force_original_aspect_ratio=increase,crop=${finalW}:${finalH},boxblur=20:3,eq=brightness=-0.12:saturation=1.1[bgout];` +
+            `[fg]${fgScale}[fgout];` +
+            `[bgout][fgout]overlay=(W-w)/2:(H-h)/2,${postFiltersCore},format=gbrp[vbase];` +
+            `[1:v]scale=${finalW}:${finalH}:flags=bilinear,fps=${outFps},setpts=PTS-STARTPTS,format=gbrp[vlight];` +
+            `[vbase][vlight]blend=all_mode=screen:shortest=1,format=yuv420p,setsar=1[vout]`;
+          filterArgs = ['-filter_complex', fc, '-map', '[vout]'];
+        } else {
+          const cropPrefix = preCropFilter ? `${preCropFilter},` : '';
+          const fc =
+            `[0:v]${cropPrefix}${scaleSimple},${postFiltersCore},format=gbrp[vbase];` +
+            `[1:v]scale=${finalW}:${finalH}:flags=bilinear,fps=${outFps},setpts=PTS-STARTPTS,format=gbrp[vlight];` +
+            `[vbase][vlight]blend=all_mode=screen:shortest=1,format=yuv420p,setsar=1[vout]`;
+          filterArgs = ['-filter_complex', fc, '-map', '[vout]'];
+        }
+      } else if (useBlurFill) {
         const fgScale = sl.zoom > 1.01
           ? `scale=${Math.round((finalW * sl.zoom) / 2) * 2}:${Math.round((finalH * sl.zoom) / 2) * 2}:force_original_aspect_ratio=decrease:flags=lanczos`
           : `scale=${finalW}:${finalH}:force_original_aspect_ratio=decrease:flags=lanczos`;
+        const prePrefix = preCropFilter ? `${preCropFilter},` : '';
         const fc =
-          `[0:v]split=2[bg][fg];` +
+          `[0:v]${prePrefix}split=2[bg][fg];` +
           `[bg]scale=${finalW}:${finalH}:force_original_aspect_ratio=increase,crop=${finalW}:${finalH},boxblur=20:3,eq=brightness=-0.12:saturation=1.1[bgout];` +
           `[fg]${fgScale}[fgout];` +
-          `[bgout][fgout]overlay=(W-w)/2:(H-h)/2,${postFilters}[vout]`;
+          `[bgout][fgout]overlay=(W-w)/2:(H-h)/2,${postFiltersCore},format=yuv420p,setsar=1[vout]`;
         filterArgs = ['-filter_complex', fc, '-map', '[vout]'];
       } else {
-        filterArgs = ['-vf', `${scaleSimple},${postFilters}`];
+        const cropPrefix = preCropFilter ? `${preCropFilter},` : '';
+        filterArgs = ['-vf', `${cropPrefix}${scaleSimple},${postFiltersCore},format=yuv420p,setsar=1`];
       }
 
       const vArgs: string[] = [
@@ -703,14 +1273,16 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
         '-progress', 'pipe:1',
         '-ss', sl.start.toFixed(4),
         '-t', inputDur.toFixed(4),
-        '-i', src.filePath,
+        '-i', slSrc.filePath,
+        ...extraInputs,
         ...filterArgs,
         '-an',
         '-r', String(outFps),
         ...CFR_ARGS,
         '-c:v', 'libx264',
         '-profile:v', 'high',
-        '-level:v', h264Level,
+        ...levelArgs,
+        '-threads', exportThreads,
         '-bf', '0',
         '-preset', preset,
         '-pix_fmt', 'yuv420p',
@@ -736,19 +1308,19 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
         );
       });
 
-      if (keepAudio && job.status !== 'cancelled') {
+      if (keepMainAudio && job.status !== 'cancelled') {
         const audioPath = path.join(jobDir, `audio_${String(idx).padStart(3, '0')}.wav`);
         audioSlicePaths[idx] = audioPath;
         const durStr = sl.outDuration.toFixed(4);
         const aArgs: string[] =
-          sl.speed >= 0.5 && sl.speed <= 2.0
+          slSrc.hasAudio && sl.speed >= 0.5 && sl.speed <= 2.0
             ? [
                 '-y',
                 '-hide_banner',
                 '-loglevel', 'error',
                 '-ss', sl.start.toFixed(4),
                 '-t', (sl.end - sl.start).toFixed(4),
-                '-i', src.filePath,
+                '-i', slSrc.filePath,
                 '-vn',
                 '-af', `atempo=${sl.speed.toFixed(3)},aresample=48000,apad`,
                 '-t', durStr,
@@ -780,10 +1352,6 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
   await Promise.all(Array.from({ length: concurrency }, () => renderSliceWorker()));
   if (job.status === 'cancelled') return;
 
-  const finalPath = path.join(JOBS_DIR, `${job.id}.mp4`);
-  job.phase = 'Empaquetando video MP4 final...';
-  job.percent = 96;
-
   const vListPath = path.join(jobDir, 'vconcat.txt');
   await fsp.writeFile(
     vListPath,
@@ -791,16 +1359,175 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
     'utf-8'
   );
 
-  const muxArgs: string[] = [
-    '-y',
-    '-hide_banner',
-    '-loglevel', 'error',
-    '-f', 'concat',
-    '-safe', '0',
-    '-i', vListPath,
-  ];
+  // Build video base path (either directly concatenated or composited with visible overlays)
+  let videoSourcePath = '';
+  let videoSourceArgs: string[] = [];
 
-  if (keepAudio && audioSlicePaths.every(Boolean)) {
+  if (visibleOverlays.length > 0 && !isPreview) {
+    job.phase = `Aplicando superposiciones (${visibleOverlays.length})...`;
+    job.percent = 91;
+    const baseVideoPath = path.join(jobDir, 'base_video.mp4');
+    await runFfmpeg(
+      [
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-f', 'concat', '-safe', '0', '-i', vListPath,
+        '-map', '0:v:0', '-c:v', 'copy', '-an', baseVideoPath,
+      ],
+      job,
+      () => {}
+    );
+
+    const compPath = path.join(jobDir, 'composited_video.mp4');
+    const compArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-i', baseVideoPath];
+    const fcParts: string[] = [];
+    let prevLabel = '0:v';
+
+    visibleOverlays.forEach((ov, i) => {
+      const inpIdx = i + 1;
+      compArgs.push(
+        '-ss', ov.srcStart.toFixed(4),
+        '-t', ov.dur.toFixed(4),
+        '-i', ov.src.filePath
+      );
+      const ovLabel = `ov${i}`;
+      const nextLabel = i === visibleOverlays.length - 1 ? 'vout' : `vx${i}`;
+      const alphaPart = ov.opacity < 0.99
+        ? `,colorchannelmixer=aa=${ov.opacity.toFixed(3)}`
+        : '';
+      fcParts.push(
+        `[${inpIdx}:v]setpts=PTS-STARTPTS+${ov.timelineStart.toFixed(4)}/TB,scale=${ov.ovW}:${ov.ovH}:flags=lanczos,format=yuva420p${alphaPart}[${ovLabel}]`
+      );
+      fcParts.push(
+        `[${prevLabel}][${ovLabel}]overlay=x=${ov.ovX}:y=${ov.ovY}:eof_action=pass:shortest=0:enable='between(t,${ov.timelineStart.toFixed(4)},${ov.timelineEnd.toFixed(4)})'[${nextLabel}]`
+      );
+      prevLabel = nextLabel;
+    });
+
+    compArgs.push(
+      '-filter_complex', fcParts.join(';'),
+      '-map', '[vout]',
+      '-an',
+      '-r', String(outFps),
+      ...CFR_ARGS,
+      '-c:v', 'libx264',
+      '-profile:v', 'high',
+      ...levelArgs,
+      '-threads', exportThreads,
+      '-bf', '0',
+      '-preset', preset,
+      '-pix_fmt', 'yuv420p',
+      '-color_range', 'tv',
+      '-colorspace', 'bt709',
+      '-color_primaries', 'bt709',
+      '-color_trc', 'bt709',
+      '-crf', exportCrf,
+      '-maxrate', maxRateStr,
+      '-bufsize', maxRateStr,
+      compPath
+    );
+    await runFfmpeg(compArgs, job, () => {});
+    videoSourcePath = compPath;
+    videoSourceArgs = ['-i', compPath];
+  } else {
+    videoSourcePath = vListPath;
+    videoSourceArgs = ['-f', 'concat', '-safe', '0', '-i', vListPath];
+  }
+
+  const finalPath = path.join(JOBS_DIR, `${job.id}.mp4`);
+  job.phase = 'Empaquetando video MP4 final...';
+  job.percent = 96;
+
+  // Build mixed audio track if main audio, overlay audio (even if off-frame!), or extra audio tracks exist
+  const hasAnyExtraAudio = !isPreview && (audibleOverlays.length > 0 || resolvedAudioTracks.length > 0);
+  const muxArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error', ...videoSourceArgs];
+
+  if (hasAnyExtraAudio) {
+    job.phase = 'Mezclando pistas de audio...';
+    let mainAudioFile: string | null = null;
+    if (keepMainAudio && audioSlicePaths.every(Boolean)) {
+      const aListPath = path.join(jobDir, 'aconcat.txt');
+      await fsp.writeFile(
+        aListPath,
+        audioSlicePaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'),
+        'utf-8'
+      );
+      mainAudioFile = aListPath;
+    }
+
+    const mixArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error'];
+    const mixFc: string[] = [];
+    const mixLabels: string[] = [];
+    let nextInputIdx = 0;
+
+    // Input 0: anchor silence matching exact totalOutDuration so amix duration=first never cuts short or overruns
+    mixArgs.push(
+      '-f', 'lavfi',
+      '-t', totalOutDuration.toFixed(4),
+      '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000'
+    );
+    const anchorIdx = nextInputIdx++;
+    mixFc.push(`[${anchorIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo[abase]`);
+    mixLabels.push('[abase]');
+
+    if (mainAudioFile) {
+      mixArgs.push('-f', 'concat', '-safe', '0', '-i', mainAudioFile);
+      const mIdx = nextInputIdx++;
+      mixFc.push(
+        `[${mIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:${totalOutDuration.toFixed(4)},asetpts=PTS-STARTPTS[amain]`
+      );
+      mixLabels.push('[amain]');
+    }
+
+    const addDelayedAudio = (
+      filePath: string,
+      srcStart: number,
+      dur: number,
+      timelineStart: number,
+      volume: number,
+      tag: string
+    ) => {
+      mixArgs.push(
+        '-ss', srcStart.toFixed(4),
+        '-t', dur.toFixed(4),
+        '-i', filePath
+      );
+      const aIdx = nextInputIdx++;
+      const delayMs = Math.max(0, Math.round(timelineStart * 1000));
+      const delayPart = delayMs > 0 ? `,adelay=${delayMs}|${delayMs}` : '';
+      mixFc.push(
+        `[${aIdx}:a]aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,volume=${volume.toFixed(3)}${delayPart}[${tag}]`
+      );
+      mixLabels.push(`[${tag}]`);
+    };
+
+    audibleOverlays.forEach((ov, i) => {
+      addDelayedAudio(ov.src.filePath, ov.srcStart, ov.dur, ov.timelineStart, ov.volume, `aov${i}`);
+    });
+    resolvedAudioTracks.forEach((at, i) => {
+      addDelayedAudio(at.src.filePath, at.srcStart, at.dur, at.timelineStart, at.volume, `atr${i}`);
+    });
+
+    // Scale inputs explicitly only if amix normalize isn't set; FFmpeg 4.4+ supports normalize=0
+    const mixedWavPath = path.join(jobDir, 'mixed_audio.wav');
+    mixFc.push(
+      `${mixLabels.join('')}amix=inputs=${mixLabels.length}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]`
+    );
+    mixArgs.push(
+      '-filter_complex', mixFc.join(';'),
+      '-map', '[aout]',
+      '-ac', '2',
+      '-ar', '48000',
+      '-c:a', 'pcm_s16le',
+      mixedWavPath
+    );
+    await runFfmpeg(mixArgs, job, () => {});
+
+    muxArgs.push('-i', mixedWavPath);
+    muxArgs.push('-map', '0:v:0', '-map', '1:a:0');
+    muxArgs.push('-c:v', 'copy');
+    muxArgs.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000');
+    muxArgs.push('-shortest');
+  } else if (keepMainAudio && audioSlicePaths.every(Boolean)) {
     const aListPath = path.join(jobDir, 'aconcat.txt');
     await fsp.writeFile(
       aListPath,
@@ -816,6 +1543,7 @@ async function renderJobAsync(job: JobRecord, src: SourceRecord, body: RenderReq
     muxArgs.push('-map', '0:v:0', '-c:v', 'copy', '-an');
   }
 
+  void videoSourcePath;
   muxArgs.push('-brand', 'isom', '-movflags', '+faststart', finalPath);
   await runFfmpeg(muxArgs, job, () => {});
 
@@ -862,8 +1590,7 @@ async function createServer() {
   app.post('/api/upload/init', async (req, res) => {
     try {
       const { filename, totalSize } = (req.body || {}) as { filename?: string; totalSize?: number };
-      const ext = path.extname(filename || '').toLowerCase() || '.mp4';
-      const safeExt = ['.mp4', '.mov', '.webm', '.mkv', '.avi'].includes(ext) ? ext : '.mp4';
+      const safeExt = pickSafeMediaExt(filename);
       const uploadId = crypto.randomUUID();
       const filePath = path.join(SOURCES_DIR, `${uploadId}${safeExt}`);
       await fsp.writeFile(filePath, Buffer.alloc(0));
@@ -989,6 +1716,7 @@ async function createServer() {
     jobs.set(jobId, job);
 
     renderJobAsync(job, src, body).catch((err) => {
+      fsp.rm(path.join(JOBS_DIR, job.id), { recursive: true, force: true }).catch(() => {});
       if (job.status !== 'cancelled') {
         job.status = 'error';
         job.error = err instanceof Error ? err.message : 'Error renderizando el video.';
@@ -1157,12 +1885,35 @@ async function createServer() {
       server: { middlewareMode: true, host: HOST, port: PORT, allowedHosts: true, hmr: false, ws: false },
       appType: 'spa',
     });
+    // Vite 8 still injects @vite/client with an unconditional WebSocket connect even when ws/hmr are false.
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const mod = await vite.transformRequest('/@vite/client');
+        if (!mod?.code) return next();
+        const patched = mod.code.replace(
+          'transport.connect(createHMRHandler(handleMessage));',
+          '/* HMR WebSocket disabled */',
+        );
+        res.setHeader('Cache-Control', 'no-cache');
+        res.type('application/javascript').send(patched);
+      } catch (err) {
+        next(err);
+      }
+    });
     app.use(vite.middlewares);
   }
 
   app.listen(PORT, HOST, () => {
-    console.log(`Cámara Lenta FF server listening on http://${HOST}:${PORT}`);
+    console.log(`Smooth Editing Crxz server listening on http://${HOST}:${PORT}`);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[server] unhandledRejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[server] uncaughtException:', err);
+});
 
 void createServer();

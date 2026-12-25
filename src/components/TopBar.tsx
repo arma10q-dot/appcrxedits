@@ -22,9 +22,14 @@ export function TopBar({ activeTab, onSelectTab, hasClip, onExportClick }: TopBa
       <button
         type="button"
         onClick={() => onSelectTab('editor')}
-        className="text-[17px] font-bold tracking-tight text-[#F1F5F9] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F43F2C] rounded"
+        className="flex items-center gap-2.5 text-[16px] font-bold tracking-tight text-[#F1F5F9] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F43F2C] rounded"
       >
-        Cámara Lenta FF
+        <img
+          src="/assets/aistudio/1798145209327_f66dcc43.png"
+          alt="Smooth Editing Crxz"
+          className="w-8 h-8 rounded-lg object-cover shrink-0 border border-[#2A3342]"
+        />
+        <span>Smooth Editing Crxz</span>
       </button>
 
       <nav className="hidden sm:flex items-center gap-6" aria-label="Navegación principal">

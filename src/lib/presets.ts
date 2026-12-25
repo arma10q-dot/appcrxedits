@@ -1,5 +1,92 @@
-import type { ColorPresetId, ColorSettings, VelocityPoint, VelocityPresetId } from '../types';
+import type {
+  AspectRatioMode,
+  ColorPresetId,
+  ColorSettings,
+  CropRect,
+  LightEffect,
+  LightPresetId,
+  VelocityPoint,
+  VelocityPresetId,
+} from '../types';
 import { clamp } from './timeMath';
+
+export const DEFAULT_CROP_RECT: CropRect = { x: 0, y: 0, w: 1, h: 1 };
+
+export interface AspectPresetMeta {
+  value: AspectRatioMode;
+  label: string;
+  /** Width / Height numeric ratio, or null for original/freeform */
+  ratio: number | null;
+}
+
+export const ASPECT_PRESETS: AspectPresetMeta[] = [
+  { value: 'original', label: 'Original', ratio: null },
+  { value: 'free', label: 'Libre', ratio: null },
+  { value: '1:1', label: '1:1', ratio: 1 },
+  { value: '9:16', label: '9:16', ratio: 9 / 16 },
+  { value: '16:9', label: '16:9', ratio: 16 / 9 },
+  { value: '4:5', label: '4:5', ratio: 4 / 5 },
+  { value: '4:3', label: '4:3', ratio: 4 / 3 },
+  { value: '3:4', label: '3:4', ratio: 3 / 4 },
+  { value: '2:3', label: '2:3', ratio: 2 / 3 },
+];
+
+export function isFullCrop(crop?: CropRect | null): boolean {
+  if (!crop) return true;
+  return crop.x <= 0.004 && crop.y <= 0.004 && crop.w >= 0.992 && crop.h >= 0.992;
+}
+
+export function normalizeCropRect(crop?: CropRect | null): CropRect {
+  if (!crop) return { ...DEFAULT_CROP_RECT };
+  const w = clamp(Number.isFinite(crop.w) ? crop.w : 1, 0.08, 1);
+  const h = clamp(Number.isFinite(crop.h) ? crop.h : 1, 0.08, 1);
+  const x = clamp(Number.isFinite(crop.x) ? crop.x : 0, 0, Math.max(0, 1 - w));
+  const y = clamp(Number.isFinite(crop.y) ? crop.y : 0, 0, Math.max(0, 1 - h));
+  return { x, y, w, h };
+}
+
+export function getAspectRatioNumeric(mode: AspectRatioMode): number | null {
+  switch (mode) {
+    case '1:1': return 1;
+    case '9:16': return 9 / 16;
+    case '16:9': return 16 / 9;
+    case '4:5': return 4 / 5;
+    case '4:3': return 4 / 3;
+    case '3:4': return 3 / 4;
+    case '2:3': return 2 / 3;
+    default: return null;
+  }
+}
+
+/**
+ * Computes a centered crop rectangle inside the normalized [0..1] source frame
+ * matching the chosen target aspect ratio.
+ */
+export function computeCenteredCrop(
+  srcW: number,
+  srcH: number,
+  mode: AspectRatioMode
+): CropRect {
+  if (mode === 'original' || mode === 'free') {
+    return { x: 0, y: 0, w: 1, h: 1 };
+  }
+  const targetRatio = getAspectRatioNumeric(mode);
+  if (!targetRatio) return { x: 0, y: 0, w: 1, h: 1 };
+  const srcRatio = Math.max(1, srcW) / Math.max(1, srcH);
+  let w = 1;
+  let h = 1;
+  if (srcRatio > targetRatio) {
+    w = clamp(targetRatio / srcRatio, 0.08, 1);
+  } else {
+    h = clamp(srcRatio / targetRatio, 0.08, 1);
+  }
+  return {
+    x: Number(((1 - w) * 0.5).toFixed(4)),
+    y: Number(((1 - h) * 0.5).toFixed(4)),
+    w: Number(w.toFixed(4)),
+    h: Number(h.toFixed(4)),
+  };
+}
 
 export interface VelocityPresetMeta {
   id: Exclude<VelocityPresetId, 'custom'>;
@@ -9,7 +96,7 @@ export interface VelocityPresetMeta {
 }
 
 function mkPt(id: string, t: number, speed: number): VelocityPoint {
-  return { id, t: clamp(t, 0, 1), speed: clamp(speed, 0.05, 4.0) };
+  return { id, t: clamp(t, 0, 1), speed: clamp(speed, 0.01, 4.0) };
 }
 
 export const VELOCITY_PRESETS: VelocityPresetMeta[] = [
@@ -96,31 +183,87 @@ export const VELOCITY_PRESETS: VelocityPresetMeta[] = [
 export interface ColorPresetMeta {
   id: Exclude<ColorPresetId, 'custom'>;
   name: string;
-  values: Omit<ColorSettings, 'preset' | 'sharpen' | 'motionBlur' | 'impactPulse'>;
+  values: Partial<ColorSettings>;
 }
 
 export const COLOR_PRESETS: ColorPresetMeta[] = [
   {
     id: 'natural',
     name: 'Original',
-    values: { brightness: 0, contrast: 1, saturation: 1, vignette: 0 },
+    values: { brightness: 0, contrast: 1, saturation: 1, vignette: 0, sharpen: 0, clarity: 0, ultraDetail: 0 },
+  },
+  {
+    id: 'ultra4k',
+    name: 'Ultra 4K Real',
+    values: {
+      brightness: 0.01,
+      contrast: 1.24,
+      saturation: 1.28,
+      vignette: 0.14,
+      sharpen: 0.65,
+      clarity: 0.72,
+      ultraDetail: 0.88,
+    },
+  },
+  {
+    id: 'calidad4k',
+    name: 'Calidad 4K',
+    values: { brightness: -0.02, contrast: 1.28, saturation: 1.42, vignette: 0.22, sharpen: 0.78, clarity: 0.75, ultraDetail: 0.55 },
+  },
+  {
+    id: 'ccpro',
+    name: 'CC Pro Crxz',
+    values: { brightness: -0.03, contrast: 1.34, saturation: 1.5, vignette: 0.28, sharpen: 0.9, clarity: 0.95, ultraDetail: 0.65 },
   },
   {
     id: 'montaje',
     name: 'Montaje',
-    values: { brightness: 0.02, contrast: 1.15, saturation: 1.2, vignette: 0.22 },
+    values: { brightness: 0.02, contrast: 1.15, saturation: 1.2, vignette: 0.22, clarity: 0.25, ultraDetail: 0.2 },
   },
   {
     id: 'noche',
     name: 'Oscuro',
-    values: { brightness: -0.04, contrast: 1.24, saturation: 0.94, vignette: 0.42 },
+    values: { brightness: -0.04, contrast: 1.24, saturation: 0.94, vignette: 0.42, clarity: 0.3, ultraDetail: 0.2 },
   },
   {
     id: 'contraste',
     name: 'Nítido FF',
-    values: { brightness: 0.02, contrast: 1.22, saturation: 1.26, vignette: 0.14 },
+    values: { brightness: 0.02, contrast: 1.22, saturation: 1.26, vignette: 0.14, sharpen: 0.45, clarity: 0.4, ultraDetail: 0.45 },
   },
 ];
+
+export const LIGHT_COLOR_SWATCHES: { hex: string; label: string }[] = [
+  { hex: '#FFFFFF', label: 'Blanco' },
+  { hex: '#FFD60A', label: 'Amarillo' },
+  { hex: '#FF8A00', label: 'Naranja' },
+  { hex: '#FF2D6C', label: 'Rosa' },
+  { hex: '#B429FF', label: 'Morado' },
+  { hex: '#0091FF', label: 'Azul' },
+  { hex: '#00D632', label: 'Verde' },
+];
+
+export function createLightFromPreset(
+  _preset: LightPresetId,
+  index = 1
+): LightEffect {
+  const id = `light-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  return {
+    id,
+    name: `Iluminación ${index}`,
+    preset: 'sun',
+    type: 'directional',
+    color: '#FFE08A',
+    intensity: 0.52,
+    radius: 0.62,
+    distance: 0.86,
+    ambient: 0.42,
+    brightness: 0.8,
+    target: 'both',
+    x: 0.78,
+    y: 0.18,
+    angle: 138,
+  };
+}
 
 /** Default to completely neutral/original so imported clips keep their exact native quality */
 export const DEFAULT_COLOR_SETTINGS: ColorSettings = {
@@ -130,23 +273,31 @@ export const DEFAULT_COLOR_SETTINGS: ColorSettings = {
   saturation: 1,
   vignette: 0,
   sharpen: 0,
+  clarity: 0,
+  ultraDetail: 0,
+  lights: [],
   motionBlur: 0,
   impactPulse: 0,
 };
 
 export function cloneColorSettings(c?: ColorSettings): ColorSettings {
-  return { ...(c ?? DEFAULT_COLOR_SETTINGS) };
+  const base = { ...DEFAULT_COLOR_SETTINGS, ...(c ?? {}) };
+  return {
+    ...base,
+    lights: Array.isArray(base.lights) ? base.lights.map((l) => ({ ...l })) : [],
+  };
 }
 
 export function getSegmentColor(
   seg: { color?: ColorSettings } | null | undefined,
   fallback: ColorSettings = DEFAULT_COLOR_SETTINGS
 ): ColorSettings {
-  return seg?.color ? { ...DEFAULT_COLOR_SETTINGS, ...seg.color } : fallback;
+  const src = seg?.color ?? fallback;
+  return cloneColorSettings(src);
 }
 
 export function getSegmentAspect<
-  T extends { mode: 'original' | '9:16' | '16:9' | '1:1'; blurFill: boolean; zoom: number; cropOffsetX: number; cropOffsetY: number }
+  T extends { mode: AspectRatioMode; blurFill: boolean; zoom: number; cropOffsetX: number; cropOffsetY: number; cropRect?: CropRect }
 >(
   seg: { zoom?: number; cropOffsetX?: number; cropOffsetY?: number } | null | undefined,
   baseAspect: T
@@ -176,6 +327,9 @@ export function hasCustomSegmentImage(seg: {
     Math.abs(c.saturation - 1) > 0.01 ||
     c.vignette > 0.02 ||
     c.sharpen > 0.02 ||
+    (c.clarity ?? 0) > 0.02 ||
+    (c.ultraDetail ?? 0) > 0.02 ||
+    Boolean(c.lights && c.lights.length > 0) ||
     c.motionBlur > 0.02 ||
     c.impactPulse > 0.02
   );

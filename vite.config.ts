@@ -8,8 +8,9 @@ export default defineConfig({
     react(),
     tailwindcss(),
     VitePWA({
-      registerType: 'autoUpdate',
+      registerType: 'prompt',
       includeAssets: [
+        'logo.png',
         'icon.svg',
         'apple-touch-icon.png',
         'pwa-192x192.png',
@@ -18,10 +19,10 @@ export default defineConfig({
       ],
       manifest: {
         id: '/',
-        name: 'Cámara Lenta FF',
-        short_name: 'Cámara FF',
+        name: 'Smooth Editing Crxz',
+        short_name: 'Smooth Crxz',
         description:
-          'Editor de cámara lenta para clips de Free Fire a 60, 120 y 240 FPS con mezcla suave y exportación MP4.',
+          'Editor de cámara lenta para clips de Free Fire a 60, 120 y 240 FPS con mezcla suave, calidad 4K, superposiciones, audio y exportación MP4.',
         theme_color: '#090B0E',
         background_color: '#090B0E',
         display: 'standalone',
@@ -84,8 +85,7 @@ export default defineConfig({
         ],
       },
       devOptions: {
-        enabled: true,
-        type: 'module',
+        enabled: false,
       },
     }),
   ],

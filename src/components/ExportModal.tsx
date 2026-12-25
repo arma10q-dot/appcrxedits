@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { X, Download, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
 import type {
   AspectSettings,
+  AudioTrackItem,
   BlendStyle,
   ClipInfo,
   ClipSegment,
@@ -11,12 +12,16 @@ import type {
   ExportProgress,
   FlowQuality,
   OutputFpsOption,
+  OverlayItem,
   TimeMap,
 } from '../types';
 import {
   downloadVideoVerified,
   startServerRender,
   uploadClipToServer,
+  type ServerAudioPayload,
+  type ServerOverlayPayload,
+  type ServerSegmentPayload,
 } from '../lib/serverApi';
 import { exportSlowMoVideo } from '../lib/exporter';
 import { computeAspectDimensions } from '../lib/mediaUtils';
@@ -25,6 +30,9 @@ import { formatBytes, formatShortTime } from '../lib/timeMath';
 interface ExportModalProps {
   open: boolean;
   clip: ClipInfo;
+  mediaSources?: Record<string, ClipInfo>;
+  overlays?: OverlayItem[];
+  audioTracks?: AudioTrackItem[];
   segments: ClipSegment[];
   timeMap: TimeMap;
   aspect: AspectSettings;
@@ -38,6 +46,9 @@ interface ExportModalProps {
   onChangeOutputFps?: (fps: OutputFpsOption) => void;
   onChangeBlendStyle?: (b: BlendStyle) => void;
   ensureUploaded?: (onProgress?: (pct: number) => void, signal?: AbortSignal) => Promise<string>;
+  ensureSourceUploaded?: (clipId: string, onProgress?: (pct: number) => void, signal?: AbortSignal) => Promise<string>;
+  ensureOverlayUploaded?: (overlayId: string, onProgress?: (pct: number) => void, signal?: AbortSignal) => Promise<string>;
+  ensureAudioUploaded?: (audioId: string, onProgress?: (pct: number) => void, signal?: AbortSignal) => Promise<string>;
   onEnsureUploaded?: (sourceId: string) => void;
   onClose: () => void;
 }
@@ -45,6 +56,9 @@ interface ExportModalProps {
 export function ExportModal({
   open,
   clip,
+  mediaSources,
+  overlays = [],
+  audioTracks = [],
   segments,
   timeMap,
   aspect,
@@ -58,12 +72,15 @@ export function ExportModal({
   onChangeOutputFps,
   onChangeBlendStyle,
   ensureUploaded,
+  ensureSourceUploaded,
+  ensureOverlayUploaded,
+  ensureAudioUploaded,
   onEnsureUploaded,
   onClose,
 }: ExportModalProps) {
   const [config, setConfig] = useState<ExportConfig>({
     fps: outputFps,
-    resolution: '1080p',
+    resolution: 'original',
     bitrateMbps: 32,
     includeAudio: false,
     engine,
@@ -103,8 +120,13 @@ export function ExportModal({
   }, []);
 
   const dims = useMemo(
-    () => computeAspectDimensions(clip.width, clip.height, aspect.mode, config.resolution),
-    [clip.width, clip.height, aspect.mode, config.resolution]
+    () => computeAspectDimensions(clip.width, clip.height, aspect.mode, config.resolution, aspect.cropRect),
+    [clip.width, clip.height, aspect.mode, config.resolution, aspect.cropRect]
+  );
+
+  const megapixels = useMemo(
+    () => ((dims.width * dims.height) / 1_000_000).toFixed(1),
+    [dims.width, dims.height]
   );
 
   const estBytes = useMemo(
@@ -136,7 +158,7 @@ export function ExportModal({
     });
 
     try {
-      // Ensure clip is uploaded to the native ffmpeg server with chunked progress
+      // Ensure primary clip and all extra clips/overlays/audio are uploaded
       let sourceId = clip.serverSourceId;
       if (!sourceId) {
         const onUploadProgress = (pct: number) => {
@@ -146,7 +168,7 @@ export function ExportModal({
             totalFrames: Math.round(timeMap.totalOutDuration * config.fps),
             percent: Math.max(1, Math.min(99, pct)),
             etaSeconds: null,
-            message: `Subiendo clip... ${pct}%`,
+            message: `Subiendo clip principal... ${pct}%`,
           });
         };
         onUploadProgress(1);
@@ -161,10 +183,103 @@ export function ExportModal({
         onEnsureUploaded?.(sourceId);
       }
 
+      // Resolve per-segment serverSourceId for multi-clip timelines
+      const resolvedSegments: ServerSegmentPayload[] = [];
+      for (const seg of segments) {
+        const segClipId = seg.sourceClipId || clip.id;
+        let segServerId =
+          segClipId === clip.id
+            ? sourceId
+            : mediaSources?.[segClipId]?.serverSourceId;
+        if (!segServerId && ensureSourceUploaded && segClipId !== clip.id) {
+          const segName = mediaSources?.[segClipId]?.name || 'clip';
+          segServerId = await ensureSourceUploaded(
+            segClipId,
+            (pct) =>
+              setProgress({
+                phase: 'preparing',
+                currentFrame: 0,
+                totalFrames: Math.round(timeMap.totalOutDuration * config.fps),
+                percent: Math.max(1, Math.min(99, pct)),
+                etaSeconds: null,
+                message: `Subiendo ${segName}... ${pct}%`,
+              }),
+            ac.signal
+          );
+        }
+        resolvedSegments.push({ ...seg, serverSourceId: segServerId || sourceId });
+      }
+
+      // Upload overlays
+      const overlayPayloads: ServerOverlayPayload[] = [];
+      for (const ov of overlays) {
+        let ovServerId = ov.serverSourceId;
+        if (!ovServerId && ensureOverlayUploaded) {
+          ovServerId = await ensureOverlayUploaded(
+            ov.id,
+            (pct) =>
+              setProgress({
+                phase: 'preparing',
+                currentFrame: 0,
+                totalFrames: Math.round(timeMap.totalOutDuration * config.fps),
+                percent: Math.max(1, Math.min(99, pct)),
+                etaSeconds: null,
+                message: `Subiendo superposición... ${pct}%`,
+              }),
+            ac.signal
+          );
+        }
+        if (ovServerId) {
+          overlayPayloads.push({
+            serverSourceId: ovServerId,
+            timelineStart: ov.timelineStart,
+            srcStart: ov.srcStart,
+            srcEnd: ov.srcEnd,
+            x: ov.x,
+            y: ov.y,
+            scale: ov.scale,
+            opacity: ov.opacity,
+            volume: ov.volume,
+            muted: ov.muted,
+          });
+        }
+      }
+
+      // Upload extra audio tracks
+      const audioPayloads: ServerAudioPayload[] = [];
+      for (const tr of audioTracks) {
+        let trServerId = tr.serverSourceId;
+        if (!trServerId && ensureAudioUploaded) {
+          trServerId = await ensureAudioUploaded(
+            tr.id,
+            (pct) =>
+              setProgress({
+                phase: 'preparing',
+                currentFrame: 0,
+                totalFrames: Math.round(timeMap.totalOutDuration * config.fps),
+                percent: Math.max(1, Math.min(99, pct)),
+                etaSeconds: null,
+                message: `Subiendo audio... ${pct}%`,
+              }),
+            ac.signal
+          );
+        }
+        if (trServerId) {
+          audioPayloads.push({
+            serverSourceId: trServerId,
+            timelineStart: tr.timelineStart,
+            srcStart: tr.srcStart,
+            srcEnd: tr.srcEnd,
+            volume: tr.volume,
+            muted: tr.muted,
+          });
+        }
+      }
+
       const finalStatus = await startServerRender(
         {
           sourceId,
-          segments,
+          segments: resolvedSegments,
           engine: config.engine,
           blendStyle: config.blendStyle,
           flowQuality: config.flowQuality,
@@ -177,9 +292,12 @@ export function ExportModal({
             cropOffsetX: aspect.cropOffsetX,
             cropOffsetY: aspect.cropOffsetY,
             zoom: aspect.zoom,
+            cropRect: aspect.cropRect,
           },
           color,
           includeAudio: config.includeAudio,
+          overlays: overlayPayloads,
+          audioTracks: audioPayloads,
           isPreview: false,
           filenameBase: clip.name,
         },
@@ -299,7 +417,7 @@ export function ExportModal({
               Exportar cámara lenta
             </h2>
             <p className="text-xs text-[#94A3B8] mt-0.5 tabular-nums">
-              {dims.width}×{dims.height} · {config.fps} FPS · {formatShortTime(timeMap.totalOutDuration)} · MP4 H.264
+              {dims.width}×{dims.height} ({megapixels} MP) · {config.fps} FPS · {formatShortTime(timeMap.totalOutDuration)} · MP4 H.264
             </p>
           </div>
           <button
@@ -473,13 +591,14 @@ export function ExportModal({
               {/* Resolution */}
               <div className="flex flex-col gap-2">
                 <span className="text-xs font-medium text-[#E2E8F0]">Resolución</span>
-                <div className="grid grid-cols-4 gap-1.5">
+                <div className="grid grid-cols-5 gap-1.5">
                   {(
                     [
                       { id: 'original', label: 'Original' },
                       { id: '720p', label: '720p' },
                       { id: '1080p', label: '1080p' },
                       { id: '1440p', label: '1440p' },
+                      { id: '2160p', label: '4K' },
                     ] as { id: ExportConfig['resolution']; label: string }[]
                   ).map((r) => (
                     <button
@@ -497,6 +616,11 @@ export function ExportModal({
                     </button>
                   ))}
                 </div>
+                <p className="text-[11px] text-[#64748B]">
+                  {config.resolution === 'original'
+                    ? 'Original conserva el 100% de los megapíxeles reales de tu clip sin reducir calidad.'
+                    : `Saldrá en ${dims.width}×${dims.height} (${megapixels} MP).`}
+                </p>
               </div>
 
               {/* Bitrate + Audio */}
@@ -507,13 +631,14 @@ export function ExportModal({
                     ~{formatBytes(estBytes)} estimados
                   </span>
                 </div>
-                <div className="grid grid-cols-3 gap-1.5">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                   {(
                     [
-                      { mbps: 18, label: 'Alta (18 Mbps)' },
-                      { mbps: 32, label: 'Ultra (32 Mbps)' },
-                      { mbps: 50, label: 'Máxima (50 Mbps)' },
-                    ] as { mbps: 18 | 32 | 50; label: string }[]
+                      { mbps: 18, label: 'Alta (18M)' },
+                      { mbps: 32, label: 'Ultra (32M)' },
+                      { mbps: 50, label: 'Máxima (50M)' },
+                      { mbps: 80, label: 'Estudio (80M)' },
+                    ] as { mbps: 18 | 32 | 50 | 80; label: string }[]
                   ).map((b) => (
                     <button
                       key={b.mbps}
@@ -531,9 +656,9 @@ export function ExportModal({
                   ))}
                 </div>
 
-                {clip.hasAudio && (
+                {(clip.hasAudio || overlays.some((o) => o.hasAudio && !o.muted) || audioTracks.some((a) => !a.muted)) && (
                   <label className="mt-1 flex items-center justify-between text-xs text-[#CBD5E1] cursor-pointer">
-                    <span>Conservar audio (silencia tramos &lt; 0.5×)</span>
+                    <span>Conservar audio (silencia clips &lt; 0.5×)</span>
                     <input
                       type="checkbox"
                       checked={config.includeAudio}

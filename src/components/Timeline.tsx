@@ -10,14 +10,22 @@ import {
   ChevronsLeft,
   ChevronLeft,
   ChevronRight,
+  Plus,
+  Copy,
+  Layers,
+  Music2,
+  X,
 } from 'lucide-react';
-import type { ClipInfo, ClipSegment, TimeMap } from '../types';
+import type { AudioTrackItem, ClipInfo, ClipSegment, OverlayItem, TimeMap } from '../types';
 import { findClosestThumbnail, type FilmstripFrame } from '../lib/mediaUtils';
 import { clamp, formatShortTime, mapSrcToOutInSegment } from '../lib/timeMath';
 import { hasCustomSegmentImage } from '../lib/presets';
 
 interface TimelineProps {
   clip: ClipInfo;
+  mediaSources?: Record<string, ClipInfo>;
+  filmstripsById?: Record<string, FilmstripFrame[]>;
+  waveformsById?: Record<string, Float32Array>;
   outTime: number;
   timeMap: TimeMap;
   segments: ClipSegment[];
@@ -29,6 +37,16 @@ interface TimelineProps {
   canUndo: boolean;
   canRedo: boolean;
   cachedSegmentIds: Set<string>;
+  overlays?: OverlayItem[];
+  selectedOverlayId?: string | null;
+  audioTracks?: AudioTrackItem[];
+  onAddClip?: () => void;
+  onDuplicateSegment?: (id: string) => void;
+  onSelectOverlay?: (id: string | null) => void;
+  onUpdateOverlay?: (id: string, patch: Partial<OverlayItem>) => void;
+  onDeleteOverlay?: (id: string) => void;
+  onUpdateAudio?: (id: string, patch: Partial<AudioTrackItem>) => void;
+  onDeleteAudio?: (id: string) => void;
   onSeekOut: (time: number) => void;
   onSelectSegment: (id: string) => void;
   onUpdateSegmentBounds: (id: string, start: number, end: number) => void;
@@ -42,6 +60,9 @@ interface TimelineProps {
 
 export function Timeline({
   clip,
+  mediaSources,
+  filmstripsById,
+  waveformsById,
   outTime,
   timeMap,
   segments,
@@ -53,6 +74,16 @@ export function Timeline({
   canUndo,
   canRedo,
   cachedSegmentIds,
+  overlays = [],
+  selectedOverlayId = null,
+  audioTracks = [],
+  onAddClip,
+  onDuplicateSegment,
+  onSelectOverlay,
+  onUpdateOverlay,
+  onDeleteOverlay,
+  onUpdateAudio,
+  onDeleteAudio,
   onSeekOut,
   onSelectSegment,
   onUpdateSegmentBounds,
@@ -73,10 +104,17 @@ export function Timeline({
     | {
         type: 'trim-start' | 'trim-end';
         segmentId: string;
+        maxDuration: number;
         initialClientX: number;
         initialStart: number;
         initialEnd: number;
         pxPerSec: number;
+      }
+    | {
+        type: 'move-overlay' | 'move-audio';
+        itemId: string;
+        initialClientX: number;
+        initialStart: number;
       }
   >(null);
 
@@ -103,24 +141,40 @@ export function Timeline({
         return;
       }
 
-      const deltaPx = e.clientX - dragState.initialClientX;
-      const deltaSrcSec = deltaPx / Math.max(10, dragState.pxPerSec);
-      const minLen = 0.08;
+      if (dragState.type === 'move-overlay' || dragState.type === 'move-audio') {
+        const el = trackRef.current;
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        const dt = ((e.clientX - dragState.initialClientX) / Math.max(1, rect.width)) * totalOut;
+        const nextStart = Math.max(0, Math.min(totalOut - 0.1, Number((dragState.initialStart + dt).toFixed(2))));
+        if (dragState.type === 'move-overlay') {
+          onUpdateOverlay?.(dragState.itemId, { timelineStart: nextStart });
+        } else {
+          onUpdateAudio?.(dragState.itemId, { timelineStart: nextStart });
+        }
+        return;
+      }
 
-      if (dragState.type === 'trim-start') {
-        const nextStart = clamp(
-          dragState.initialStart + deltaSrcSec,
-          0,
-          dragState.initialEnd - minLen
-        );
-        onUpdateSegmentBounds(dragState.segmentId, nextStart, dragState.initialEnd);
-      } else {
-        const nextEnd = clamp(
-          dragState.initialEnd + deltaSrcSec,
-          dragState.initialStart + minLen,
-          clip.duration
-        );
-        onUpdateSegmentBounds(dragState.segmentId, dragState.initialStart, nextEnd);
+      if (dragState.type === 'trim-start' || dragState.type === 'trim-end') {
+        const deltaPx = e.clientX - dragState.initialClientX;
+        const deltaSrcSec = deltaPx / Math.max(10, dragState.pxPerSec);
+        const minLen = 0.08;
+
+        if (dragState.type === 'trim-start') {
+          const nextStart = clamp(
+            dragState.initialStart + deltaSrcSec,
+            0,
+            dragState.initialEnd - minLen
+          );
+          onUpdateSegmentBounds(dragState.segmentId, nextStart, dragState.initialEnd);
+        } else {
+          const nextEnd = clamp(
+            dragState.initialEnd + deltaSrcSec,
+            dragState.initialStart + minLen,
+            dragState.maxDuration
+          );
+          onUpdateSegmentBounds(dragState.segmentId, dragState.initialStart, nextEnd);
+        }
       }
     };
 
@@ -131,12 +185,12 @@ export function Timeline({
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
     };
-  }, [dragState, clip.duration, totalOut, onSeekOut, onUpdateSegmentBounds]);
+  }, [dragState, totalOut, onSeekOut, onUpdateSegmentBounds, onUpdateOverlay, onUpdateAudio]);
 
   // Ruler ticks based on the RIPPLE output duration (only the video that actually remains!)
   const rulerTicks = useMemo(() => {
     const approxStep = totalOut / (8 * zoom);
-    const niceSteps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30];
+    const niceSteps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120];
     const step = niceSteps.find((s) => s >= approxStep) ?? 30;
     const ticks: number[] = [];
     for (let t = 0; t <= totalOut + 0.001; t += step) {
@@ -172,10 +226,12 @@ export function Timeline({
     const totalPx = el.getBoundingClientRect().width;
     const segPx = Math.max(24, (layoutOutDur / totalOut) * totalPx);
     const srcDur = Math.max(0.05, seg.end - seg.start);
+    const segClip = (seg.sourceClipId && mediaSources?.[seg.sourceClipId]) || clip;
     onSelectSegment(seg.id);
     setDragState({
       type,
       segmentId: seg.id,
+      maxDuration: segClip.duration,
       initialClientX: e.clientX,
       initialStart: seg.start,
       initialEnd: seg.end,
@@ -200,6 +256,18 @@ export function Timeline({
 
           <span className="h-3.5 w-px bg-[#232A35]" aria-hidden="true" />
 
+          {onAddClip && (
+            <button
+              type="button"
+              onClick={onAddClip}
+              title="Agregar otro video a la línea de tiempo"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F43F2C]/15 text-[#FF8575] hover:bg-[#F43F2C]/25 font-medium cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Agregar clip</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onSplit}
@@ -209,6 +277,18 @@ export function Timeline({
             <Scissors className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Dividir</span>
           </button>
+
+          {onDuplicateSegment && selectedSegmentId && (
+            <button
+              type="button"
+              onClick={() => onDuplicateSegment(selectedSegmentId)}
+              title="Duplicar clip seleccionado"
+              className="inline-flex items-center gap-1 text-[#CBD5E1] hover:text-white cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Duplicar</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -366,13 +446,17 @@ export function Timeline({
               const isSlow = layout.isSlowMo;
               const isCached = cachedSegmentIds.has(seg.id);
 
+              const segClip = (seg.sourceClipId && mediaSources?.[seg.sourceClipId]) || clip;
+              const segStrip = (seg.sourceClipId && filmstripsById?.[seg.sourceClipId]) || filmstrip;
+
               // Pick clean evenly-spaced thumbnails matching THIS segment's real source timestamps
               const thumbCount = Math.max(1, Math.min(12, Math.round((widthPct * zoom) / 9)));
               const thumbs = Array.from({ length: thumbCount }, (_, i) => {
                 const frac = thumbCount === 1 ? 0.5 : i / (thumbCount - 1);
                 const srcT = seg.start + frac * (seg.end - seg.start);
-                return findClosestThumbnail(filmstrip, srcT);
+                return findClosestThumbnail(segStrip, srcT);
               });
+              void segClip;
 
               const speedLabel = seg.useCurve
                 ? 'Curva'
@@ -476,6 +560,27 @@ export function Timeline({
                     </div>
                   )}
 
+                  {/* Clickable keyframe diamond markers (◇) */}
+                  {(seg.keyframes?.length ?? 0) > 0 && (
+                    <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 h-4 pointer-events-none z-10">
+                      {seg.keyframes!.map((kf) => (
+                        <button
+                          key={kf.id}
+                          type="button"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectSegment(seg.id);
+                            onSeekOut(layout.outStart + clamp(kf.t, 0, 1) * layout.outDuration);
+                          }}
+                          title={`Fotograma clave (${kf.zoom.toFixed(2)}×)`}
+                          style={{ left: `${clamp(kf.t, 0.02, 0.98) * 100}%` }}
+                          className="pointer-events-auto absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-2.5 h-2.5 rotate-45 bg-[#22D3EE] border border-[#090B0E] shadow-sm hover:scale-125 transition-transform cursor-pointer"
+                        />
+                      ))}
+                    </div>
+                  )}
+
                   {/* Subtle bottom scrim & unboxed clip metadata (speed + duration) */}
                   <div className="pointer-events-none absolute inset-x-0 bottom-0 h-6 bg-gradient-to-t from-black/80 via-black/35 to-transparent flex items-end justify-between px-1.5 pb-1">
                     <span
@@ -519,6 +624,19 @@ export function Timeline({
                 </div>
               );
             })}
+            {onAddClip && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAddClip();
+                }}
+                title="Agregar otro video clip (+)"
+                className="w-10 shrink-0 h-full rounded-[5px] border border-dashed border-[#344052] bg-[#10151E] hover:border-[#F43F2C] hover:text-white text-[#94A3B8] flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <Plus className="w-4 h-4" aria-hidden="true" />
+              </button>
+            )}
           </div>
 
           {/* Audio waveform synced to remaining segments */}
@@ -529,17 +647,29 @@ export function Timeline({
               setDragState({ type: 'playhead' });
             }}
           >
-            {hasAudio && waveform.length > 0 ? (
+            {hasAudio || segments.some((s) => Boolean(s.sourceClipId && (waveformsById?.[s.sourceClipId]?.length ?? 0) > 0)) ? (
               timeMap.layouts.map((layout) => {
+                const seg = segments[layout.segmentIndex];
+                const segClip = (seg?.sourceClipId && mediaSources?.[seg.sourceClipId]) || clip;
+                const segWave = (seg?.sourceClipId && waveformsById?.[seg.sourceClipId]) || waveform;
                 const widthPct = (layout.outDuration / totalOut) * 100;
+                if (!segWave || segWave.length === 0) {
+                  return (
+                    <div
+                      key={layout.segmentId}
+                      className="h-full flex items-center px-1 pointer-events-none"
+                      style={{ width: `${widthPct}%`, minWidth: '4px' }}
+                    />
+                  );
+                }
                 const startBucket = Math.floor(
-                  (layout.srcStart / Math.max(0.1, clip.duration)) * waveform.length
+                  (layout.srcStart / Math.max(0.1, segClip.duration)) * segWave.length
                 );
                 const endBucket = Math.max(
                   startBucket + 1,
-                  Math.ceil((layout.srcEnd / Math.max(0.1, clip.duration)) * waveform.length)
+                  Math.ceil((layout.srcEnd / Math.max(0.1, segClip.duration)) * segWave.length)
                 );
-                const slice = Array.from(waveform.slice(startBucket, endBucket));
+                const slice = Array.from(segWave.slice(startBucket, endBucket));
                 const step = Math.max(1, Math.floor(slice.length / 80));
                 const bars: number[] = [];
                 for (let i = 0; i < slice.length; i += step) bars.push(slice[i]);
@@ -566,6 +696,107 @@ export function Timeline({
               </span>
             )}
           </div>
+
+          {/* Superposición (Video Overlay) track row */}
+          {overlays.length > 0 && (
+            <div className="relative h-6 mt-1.5 rounded-[5px] bg-[#0D131B] border border-[#1E2530] overflow-hidden">
+              {overlays.map((ov) => {
+                const dur = Math.max(0.1, ov.srcEnd - ov.srcStart);
+                const leftPct = clamp((ov.timelineStart / totalOut) * 100, 0, 98);
+                const widthPct = Math.max(2, Math.min(100 - leftPct, (dur / totalOut) * 100));
+                const isSel = selectedOverlayId === ov.id;
+                const offFrame = ov.x < -0.1 || ov.x > 1.1 || ov.y < -0.1 || ov.y > 1.1;
+                return (
+                  <div
+                    key={ov.id}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      onSelectOverlay?.(ov.id);
+                      setDragState({
+                        type: 'move-overlay',
+                        itemId: ov.id,
+                        initialClientX: e.clientX,
+                        initialStart: ov.timelineStart,
+                      });
+                    }}
+                    title="Superposición — arrastra para mover inicio"
+                    style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                    className={`absolute top-0.5 bottom-0.5 rounded px-1.5 flex items-center justify-between gap-1 text-[10px] cursor-grab active:cursor-grabbing ${
+                      isSel
+                        ? 'bg-[#0891B2]/55 ring-1 ring-[#22D3EE] text-white'
+                        : 'bg-[#0E7490]/40 border border-[#22D3EE]/35 text-[#CFFAFE]'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1 min-w-0 truncate">
+                      <Layers className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                      <span className="truncate">{ov.name}{offFrame ? ' (solo audio)' : ''}</span>
+                    </span>
+                    {onDeleteOverlay && (
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteOverlay(ov.id);
+                        }}
+                        className="shrink-0 opacity-75 hover:opacity-100 cursor-pointer"
+                        title="Quitar superposición"
+                      >
+                        <X className="w-3 h-3" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Extra Audio / Sound track row */}
+          {audioTracks.length > 0 && (
+            <div className="relative h-6 mt-1.5 rounded-[5px] bg-[#0D1614] border border-[#1E2A26] overflow-hidden">
+              {audioTracks.map((tr) => {
+                const dur = Math.max(0.1, tr.srcEnd - tr.srcStart);
+                const leftPct = clamp((tr.timelineStart / totalOut) * 100, 0, 98);
+                const widthPct = Math.max(2, Math.min(100 - leftPct, (dur / totalOut) * 100));
+                return (
+                  <div
+                    key={tr.id}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      setDragState({
+                        type: 'move-audio',
+                        itemId: tr.id,
+                        initialClientX: e.clientX,
+                        initialStart: tr.timelineStart,
+                      });
+                    }}
+                    title="Audio extra — arrastra para mover inicio"
+                    style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                    className="absolute top-0.5 bottom-0.5 rounded px-1.5 flex items-center justify-between gap-1 text-[10px] bg-[#059669]/35 border border-[#34D399]/35 text-[#D1FAE5] cursor-grab active:cursor-grabbing"
+                  >
+                    <span className="inline-flex items-center gap-1 min-w-0 truncate">
+                      <Music2 className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                      <span className="truncate">{tr.name}</span>
+                    </span>
+                    {onDeleteAudio && (
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteAudio(tr.id);
+                        }}
+                        className="shrink-0 opacity-75 hover:opacity-100 cursor-pointer"
+                        title="Quitar audio"
+                      >
+                        <X className="w-3 h-3" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           {/* Crisp vertical playhead */}
           <div

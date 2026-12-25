@@ -1,6 +1,6 @@
 import type { ClipSegment, SegmentLayout, TimeMap, TimeMapSample, VelocityPoint } from '../types';
 
-export const MIN_SPEED = 0.05;
+export const MIN_SPEED = 0.01;
 export const MAX_SPEED = 4.0;
 
 export function clamp(v: number, min: number, max: number): number {

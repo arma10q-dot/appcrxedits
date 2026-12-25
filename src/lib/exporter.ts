@@ -136,7 +136,8 @@ export async function exportSlowMoVideo(params: ExportJobParams): Promise<void> 
     video.videoWidth || clip.width,
     video.videoHeight || clip.height,
     aspect.mode,
-    config.resolution
+    config.resolution,
+    aspect.cropRect
   );
 
   const outFps = config.fps;
@@ -261,6 +262,7 @@ export async function exportSlowMoVideo(params: ExportJobParams): Promise<void> 
 
     const hasFx =
       frameColor.sharpen > 0.02 ||
+      (frameColor.clarity ?? 0) > 0.02 ||
       Math.abs(frameColor.contrast - 1) > 0.01 ||
       Math.abs(frameColor.brightness) > 0.005 ||
       Math.abs(frameColor.saturation - 1) > 0.01 ||

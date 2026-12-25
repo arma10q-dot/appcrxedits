@@ -1,11 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
-import { Upload, Film, Loader2, Download } from 'lucide-react';
-import {
-  downloadVideoVerified,
-  fetchRecentExports,
-  type RecentExportItem,
-} from '../lib/serverApi';
-import { formatBytes } from '../lib/timeMath';
+import { useRef, useState } from 'react';
+import { Upload, Film, Loader2, History, RotateCcw, Trash2 } from 'lucide-react';
+import type { SavedDraftMeta } from '../lib/projectAutosave';
 
 interface UploadHeroProps {
   onFileSelected: (file: File) => void;
@@ -13,6 +8,10 @@ interface UploadHeroProps {
   loadingDemo: boolean;
   demoProgress: number;
   errorMsg: string | null;
+  savedDraft?: SavedDraftMeta | null;
+  restoringDraft?: boolean;
+  onRestoreDraft?: () => void;
+  onDiscardDraft?: () => void;
 }
 
 export function UploadHero({
@@ -21,30 +20,13 @@ export function UploadHero({
   loadingDemo,
   demoProgress,
   errorMsg,
+  savedDraft = null,
+  restoringDraft = false,
+  onRestoreDraft,
+  onDiscardDraft,
 }: UploadHeroProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
-  const [recentExports, setRecentExports] = useState<RecentExportItem[]>([]);
-  const [downloadingId, setDownloadingId] = useState<string | null>(null);
-  const [downloadPct, setDownloadPct] = useState(0);
-  const [downloadErr, setDownloadErr] = useState<string | null>(null);
-
-  useEffect(() => {
-    void fetchRecentExports().then(setRecentExports);
-  }, []);
-
-  const handleRecoverDownload = async (item: RecentExportItem) => {
-    setDownloadErr(null);
-    setDownloadingId(item.id);
-    setDownloadPct(1);
-    try {
-      await downloadVideoVerified(item.fileUrl, item.filename, (pct) => setDownloadPct(pct));
-    } catch (err) {
-      setDownloadErr(err instanceof Error ? err.message : 'No se pudo descargar el archivo.');
-    } finally {
-      setDownloadingId(null);
-    }
-  };
 
   const handleFiles = (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -54,23 +36,98 @@ export function UploadHero({
   };
 
   return (
-    <main className="flex-1 flex flex-col items-center justify-center px-6 py-12 lg:py-16">
-      <div className="w-full max-w-[960px] flex flex-col gap-10">
+    <main className="relative flex-1 flex flex-col items-center justify-center px-6 py-12 lg:py-16 overflow-hidden">
+      {/* Background image at 70% opacity (reduced by 30%) */}
+      <img
+        src="/assets/aistudio/_074707C3-0C7C-4392-98C9-EBC5C5493D25__1d0b8897.png"
+        alt=""
+        aria-hidden="true"
+        className="pointer-events-none select-none absolute inset-0 w-full h-full object-cover opacity-70"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[#090B0E]/45 via-[#090B0E]/25 to-[#090B0E]/75"
+      />
+
+      <div className="relative z-10 w-full max-w-[960px] flex flex-col gap-10">
         <div className="flex flex-col gap-4 max-w-2xl">
-          <p className="text-xs font-medium text-[#94A3B8] tracking-wide">
-            60 FPS · 120 FPS · 240 FPS · Exportación MP4 sin marcas de agua
-          </p>
+          <div className="flex items-center gap-3">
+            <img
+              src="/assets/aistudio/1798145209327_f66dcc43.png"
+              alt="Smooth Editing Crxz"
+              className="w-10 h-10 rounded-lg object-cover border border-[#232A35]"
+            />
+            <div>
+              <div className="text-sm font-bold text-[#F1F5F9] tracking-tight">Smooth Editing Crxz</div>
+              <p className="text-xs font-medium text-[#CBD5E1] tracking-wide">
+                60 · 120 · 240 FPS · Calidad 4K · Exportación MP4 sin marcas
+              </p>
+            </div>
+          </div>
           <h1
-            className="text-[clamp(2rem,4vw,3.25rem)] font-bold tracking-[-0.03em] leading-[1.08] text-[#F1F5F9]"
+            className="text-[clamp(2rem,4vw,3.25rem)] font-bold tracking-[-0.03em] leading-[1.08] text-[#F1F5F9] drop-shadow-sm"
             style={{ textWrap: 'balance' }}
           >
-            Cámara lenta fluida al milisegundo para tus clips de Free Fire
+            Cámara lenta fluida al milisegundo para tus clips
           </h1>
-          <p className="text-[15px] leading-relaxed text-[#94A3B8] max-w-[60ch]">
-            Importa tu video grabado a 60, 120 o 240 FPS. Corta justo donde decidas, aplica cámara
-            lenta con mezcla suave sin efecto agua y exporta en MP4 H.264 verificado.
+          <p className="text-[15px] leading-relaxed text-[#CBD5E1] max-w-[60ch]">
+            Importa varios clips a 60, 120 o 240 FPS, agrega superposiciones y audio extra, aplica
+            color calidad 4K y exporta en MP4 H.264 ultra fluido.
           </p>
         </div>
+
+        {savedDraft && onRestoreDraft && (
+          <div className="rounded-xl border border-[#22D3EE]/40 bg-[#0D1A24]/90 backdrop-blur-sm p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-lg bg-[#0E7490]/30 border border-[#22D3EE]/35 flex items-center justify-center text-[#67E8F9] shrink-0">
+                <History className="w-4 h-4" aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-[#F1F5F9]">
+                  Edición guardada automáticamente
+                </div>
+                <p className="text-xs text-[#CBD5E1] truncate mt-0.5">
+                  {savedDraft.clip.name} · {savedDraft.segments.length}{' '}
+                  {savedDraft.segments.length === 1 ? 'clip' : 'clips'}
+                  {savedDraft.segments.some((s) => (s.keyframes?.length ?? 0) > 0)
+                    ? ' · con fotogramas clave'
+                    : ''}
+                  {' · '}
+                  {new Date(savedDraft.savedAt).toLocaleTimeString('es', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {onDiscardDraft && (
+                <button
+                  type="button"
+                  disabled={restoringDraft}
+                  onClick={onDiscardDraft}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#334155] text-[#CBD5E1] hover:text-white hover:bg-[#1B2533] disabled:opacity-50 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Descartar</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={restoringDraft}
+                onClick={onRestoreDraft}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md bg-[#22D3EE] text-[#041016] hover:bg-[#67E8F9] disabled:opacity-60 cursor-pointer"
+              >
+                {restoringDraft ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>{restoringDraft ? 'Restaurando...' : 'Continuar editando'}</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         <div
           onDragOver={(e) => {
@@ -83,10 +140,10 @@ export function UploadHero({
             setDragging(false);
             handleFiles(e.dataTransfer.files);
           }}
-          className={`rounded-xl border border-dashed p-10 lg:p-12 transition-colors flex flex-col items-center text-center gap-6 ${
+          className={`rounded-xl border border-dashed p-10 lg:p-12 transition-colors backdrop-blur-sm flex flex-col items-center text-center gap-6 ${
             dragging
-              ? 'border-[#F43F2C] bg-[#F43F2C]/8'
-              : 'border-[#2D3645] bg-[#10141A] hover:border-[#3E495C]'
+              ? 'border-[#F43F2C] bg-[#F43F2C]/12'
+              : 'border-[#334155]/80 bg-[#10141A]/75 hover:border-[#475569]'
           }`}
         >
           <input
@@ -145,52 +202,7 @@ export function UploadHero({
           </div>
         </div>
 
-        {recentExports.length > 0 && (
-          <div className="flex flex-col gap-2 pt-1">
-            <div className="flex items-center justify-between text-xs text-[#94A3B8]">
-              <span className="font-medium text-[#E2E8F0]">Exportaciones listas para recuperar</span>
-              {downloadErr && <span className="text-[#FCA5A5]">{downloadErr}</span>}
-            </div>
-            <div className="flex flex-col divide-y divide-[#1D232E] border border-[#232A35] rounded-lg bg-[#10141A] overflow-hidden">
-              {recentExports.map((item) => {
-                const isBusy = downloadingId === item.id;
-                return (
-                  <div
-                    key={item.id}
-                    className="px-4 py-2.5 flex items-center justify-between gap-4 text-xs"
-                  >
-                    <div className="min-w-0 flex items-center gap-3">
-                      <span className="font-mono text-[#E2E8F0] truncate">{item.filename}</span>
-                      <span className="font-mono text-[#64748B] tabular-nums shrink-0">
-                        {formatBytes(item.sizeBytes)}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={downloadingId !== null}
-                      onClick={() => void handleRecoverDownload(item)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#F43F2C]/15 text-[#FF8575] hover:bg-[#F43F2C]/25 font-medium shrink-0 cursor-pointer disabled:opacity-60"
-                    >
-                      {isBusy ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                          <span className="tabular-nums">{downloadPct}%</span>
-                        </>
-                      ) : (
-                        <>
-                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>Descargar MP4</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pt-2 border-t border-[#1D232E]">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pt-2 border-t border-white/10">
           <div className="flex flex-col gap-1.5 pt-4">
             <h3 className="text-sm font-semibold text-[#F1F5F9]">Mezcla suave sin deformaciones</h3>
             <p className="text-xs leading-relaxed text-[#94A3B8]">

@@ -576,8 +576,10 @@ export function applyPostFxInPlace(
   impactPulse: number,
   scratchBuf?: Uint8ClampedArray | null
 ): void {
-  const doSharp = color.sharpen > 0.02;
-  const sharpAmt = color.sharpen * 1.1;
+  const clarity = Math.max(0, Math.min(1, color.clarity ?? 0));
+  const ultraDetail = Math.max(0, Math.min(1, color.ultraDetail ?? 0));
+  const doSharp = color.sharpen > 0.02 || clarity > 0.02 || ultraDetail > 0.02;
+  const sharpAmt = color.sharpen * 1.1 + clarity * 0.45 + ultraDetail * 0.85;
 
   if (doSharp) {
     const src =
@@ -607,13 +609,29 @@ export function applyPostFxInPlace(
   const brightness = color.brightness * 255 + impactPulse * 14;
   const sat = color.saturation + impactPulse * 0.18;
   const vignette = Math.min(1, color.vignette + impactPulse * 0.22);
+  const doClarity = clarity > 0.02;
   const doColor =
     Math.abs(contrast - 1) > 0.01 ||
     Math.abs(brightness) > 0.5 ||
-    Math.abs(sat - 1) > 0.01;
+    Math.abs(sat - 1) > 0.01 ||
+    doClarity;
   const doVignette = vignette > 0.02;
 
   if (!doColor && !doVignette) return;
+
+  let clarityLut: Uint8Array | null = null;
+  if (doClarity) {
+    clarityLut = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) {
+      const n = i / 255;
+      const sCurve = n - Math.sin(n * Math.PI * 2) * (clarity * 0.085);
+      const popped =
+        sCurve > 0.5
+          ? sCurve + (sCurve - 0.5) * clarity * 0.12
+          : sCurve - (0.5 - sCurve) * clarity * 0.05;
+      clarityLut[i] = Math.max(0, Math.min(255, Math.round(popped * 255)));
+    }
+  }
 
   const halfW = w * 0.5;
   const halfH = h * 0.5;
@@ -637,6 +655,15 @@ export function applyPostFxInPlace(
         r = luma + (r - luma) * sat;
         g = luma + (g - luma) * sat;
         b = luma + (b - luma) * sat;
+
+        if (clarityLut) {
+          const ri = r < 0 ? 0 : r > 255 ? 255 : r | 0;
+          const gi = g < 0 ? 0 : g > 255 ? 255 : g | 0;
+          const bi = b < 0 ? 0 : b > 255 ? 255 : b | 0;
+          r = clarityLut[ri];
+          g = clarityLut[gi];
+          b = clarityLut[bi];
+        }
       }
 
       if (doVignette) {

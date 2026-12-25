@@ -13,7 +13,7 @@ interface VelocityCurveProps {
   compact?: boolean;
 }
 
-const SPEED_TICKS = [4.0, 2.0, 1.0, 0.5, 0.25, 0.1, 0.05];
+const SPEED_TICKS = [4.0, 2.0, 1.0, 0.5, 0.25, 0.1, 0.05, 0.01];
 
 function speedToY(speed: number): number {
   const s = clamp(speed, MIN_SPEED, MAX_SPEED);
@@ -208,7 +208,7 @@ export function VelocityCurve({
                   fontSize="10"
                   fontFamily="JetBrains Mono, monospace"
                 >
-                  {tick < 1 ? tick.toFixed(tick === 0.25 || tick === 0.05 ? 2 : 1) : tick.toFixed(0)}×
+                  {tick < 1 ? tick.toFixed(tick === 0.25 || tick === 0.05 || tick === 0.01 ? 2 : 1) : tick.toFixed(0)}×
                 </text>
               </g>
             );

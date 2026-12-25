@@ -80,6 +80,16 @@ input[type="range"].studio-slider.accent-slider::-moz-range-thumb {
   background: #F43F2C;
 }
 
+input[type="range"].studio-slider.cyan-slider::-webkit-slider-thumb {
+  background: #FFFFFF;
+  border: 2px solid #22D3EE;
+}
+
+input[type="range"].studio-slider.cyan-slider::-moz-range-thumb {
+  background: #FFFFFF;
+  border: 2px solid #22D3EE;
+}
+
 /* Subtle custom scrollbars for timeline & inspector */
 ::-webkit-scrollbar {
   width: 8px;

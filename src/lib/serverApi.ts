@@ -15,6 +15,7 @@ export interface ServerUploadResult {
   duration: number;
   detectedFps: number;
   hasAudio: boolean;
+  hasVideo?: boolean;
   codec: string;
 }
 
@@ -30,18 +31,46 @@ export interface ServerJobStatus {
   fileUrl?: string;
 }
 
+export interface ServerSegmentPayload extends ClipSegment {
+  serverSourceId?: string;
+}
+
+export interface ServerOverlayPayload {
+  serverSourceId: string;
+  timelineStart: number;
+  srcStart: number;
+  srcEnd: number;
+  x: number;
+  y: number;
+  scale: number;
+  opacity: number;
+  volume: number;
+  muted: boolean;
+}
+
+export interface ServerAudioPayload {
+  serverSourceId: string;
+  timelineStart: number;
+  srcStart: number;
+  srcEnd: number;
+  volume: number;
+  muted: boolean;
+}
+
 export interface ServerRenderPayload {
   sourceId: string;
-  segments: ClipSegment[];
+  segments: ServerSegmentPayload[];
   engine: EngineMode;
   blendStyle: BlendStyle;
   flowQuality: FlowQuality;
   outFps: OutputFpsOption;
-  resolution: 'original' | '720p' | '1080p' | '1440p';
+  resolution: 'original' | '720p' | '1080p' | '1440p' | '2160p';
   bitrateMbps: number;
   aspect: AspectSettings;
   color: ColorSettings;
   includeAudio?: boolean;
+  overlays?: ServerOverlayPayload[];
+  audioTracks?: ServerAudioPayload[];
   isPreview?: boolean;
   filenameBase?: string;
 }
@@ -154,29 +183,94 @@ export async function startServerRender(
   signal?.addEventListener('abort', onAbort, { once: true });
 
   try {
+    let consecutiveErrors = 0;
+    let consecutive404 = 0;
+    let lastStatus: ServerJobStatus | null = null;
+
     while (true) {
       if (signal?.aborted) {
         return {
           id: jobId,
           status: 'cancelled',
-          percent: 0,
+          percent: lastStatus?.percent ?? 0,
           phase: 'Cancelado.',
           etaSeconds: null,
         };
       }
 
-      const pollRes = await fetch(`/api/jobs/${jobId}`, { cache: 'no-store' });
-      if (!pollRes.ok) {
-        throw new Error('Se perdió el estado del renderizado.');
-      }
-      const status = (await pollRes.json()) as ServerJobStatus;
-      onProgress(status);
+      try {
+        const pollRes = await fetch(`/api/jobs/${jobId}`, { cache: 'no-store' });
+        if (!pollRes.ok) {
+          // Retry transient proxy/server errors (429, 5xx) and short-lived 404 races
+          if (pollRes.status === 404) {
+            consecutive404 += 1;
+            if (consecutive404 > 6) {
+              throw new Error(
+                'El servidor se reinició o perdió el renderizado. Vuelve a intentar la exportación.'
+              );
+            }
+          } else if (pollRes.status === 429 || pollRes.status >= 500) {
+            consecutiveErrors += 1;
+            if (consecutiveErrors > 16) {
+              throw new Error(
+                'La conexión con el servidor se interrumpió durante la exportación. Vuelve a intentarlo.'
+              );
+            }
+          } else {
+            throw new Error(await readErrorMessage(pollRes, 'No se pudo consultar el renderizado'));
+          }
 
-      if (status.status === 'done' || status.status === 'error' || status.status === 'cancelled') {
-        return status;
+          const backoffMs = Math.min(3000, 450 * Math.max(1, consecutiveErrors + consecutive404));
+          if (lastStatus) {
+            onProgress({ ...lastStatus, phase: 'Reconectando con el renderizado...' });
+          }
+          await new Promise((r) => setTimeout(r, backoffMs));
+          continue;
+        }
+
+        const status = (await pollRes.json()) as ServerJobStatus;
+        consecutiveErrors = 0;
+        consecutive404 = 0;
+        lastStatus = status;
+        onProgress(status);
+
+        if (status.status === 'done' || status.status === 'error' || status.status === 'cancelled') {
+          return status;
+        }
+      } catch (pollErr) {
+        if (signal?.aborted) {
+          return {
+            id: jobId,
+            status: 'cancelled',
+            percent: lastStatus?.percent ?? 0,
+            phase: 'Cancelado.',
+            etaSeconds: null,
+          };
+        }
+        const msg = pollErr instanceof Error ? pollErr.message : String(pollErr);
+        // Re-throw fatal errors we intentionally constructed above
+        if (
+          msg.includes('El servidor se reinició') ||
+          msg.includes('La conexión con el servidor se interrumpió') ||
+          msg.includes('No se pudo consultar')
+        ) {
+          throw pollErr;
+        }
+        consecutiveErrors += 1;
+        if (consecutiveErrors > 16) {
+          throw new Error(
+            'Se perdió temporalmente la conexión con el servidor. Vuelve a intentar exportar.'
+          );
+        }
+        const backoffMs = Math.min(2500, 450 * consecutiveErrors);
+        if (lastStatus) {
+          onProgress({ ...lastStatus, phase: 'Reconectando con el renderizado...' });
+        }
+        await new Promise((r) => setTimeout(r, backoffMs));
+        continue;
       }
 
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 350));
     }
   } finally {
     signal?.removeEventListener('abort', onAbort);

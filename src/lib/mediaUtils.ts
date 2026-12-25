@@ -1,4 +1,5 @@
-import type { AspectSettings, ClipInfo } from '../types';
+import type { AspectSettings, ClipInfo, CropRect } from '../types';
+import { getAspectRatioNumeric, isFullCrop, normalizeCropRect } from './presets';
 
 export interface FilmstripFrame {
   time: number;
@@ -9,7 +10,11 @@ export interface FilmstripFrame {
  * Waits for a video element to finish seeking cleanly.
  */
 export function seekVideo(video: HTMLVideoElement, time: number): Promise<void> {
-  const target = Math.max(0, Math.min(video.duration || 0, time));
+  if (!Number.isFinite(time) || video.readyState < 1) {
+    return Promise.resolve();
+  }
+  const maxDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Math.max(0, time);
+  const target = Math.max(0, Math.min(maxDur, time));
   return new Promise((resolve) => {
     if (Math.abs(video.currentTime - target) < 0.0008 && video.readyState >= 2) {
       resolve();
@@ -25,28 +30,41 @@ export function seekVideo(video: HTMLVideoElement, time: number): Promise<void> 
     };
     const timer = window.setTimeout(finish, 900);
     video.addEventListener('seeked', finish, { once: true });
-    video.currentTime = target;
+    try {
+      video.currentTime = target;
+    } catch {
+      finish();
+    }
   });
 }
 
 /**
- * Computes destination canvas dimensions given source dimensions and aspect ratio mode.
+ * Computes destination canvas dimensions given source dimensions, aspect ratio mode,
+ * optional resolution preset, and optional normalized crop rectangle.
  */
 export function computeAspectDimensions(
   srcW: number,
   srcH: number,
   mode: AspectSettings['mode'],
-  resolution: 'original' | '720p' | '1080p' | '1440p' = 'original'
+  resolution: 'original' | '720p' | '1080p' | '1440p' | '2160p' = 'original',
+  cropRect?: CropRect
 ): { width: number; height: number } {
-  let targetAspect = srcW / Math.max(1, srcH);
-  if (mode === '9:16') targetAspect = 9 / 16;
-  else if (mode === '16:9') targetAspect = 16 / 9;
-  else if (mode === '1:1') targetAspect = 1;
+  const hasCrop = !isFullCrop(cropRect);
+  const norm = hasCrop ? normalizeCropRect(cropRect) : null;
+  const effW = norm ? Math.max(16, srcW * norm.w) : Math.max(16, srcW);
+  const effH = norm ? Math.max(16, srcH * norm.h) : Math.max(16, srcH);
 
-  let baseShort = Math.min(srcW, srcH);
+  const fixedRatio = getAspectRatioNumeric(mode);
+  const targetAspect =
+    fixedRatio !== null
+      ? fixedRatio
+      : effW / Math.max(1, effH);
+
+  let baseShort = Math.min(effW, effH);
   if (resolution === '720p') baseShort = 720;
   else if (resolution === '1080p') baseShort = 1080;
   else if (resolution === '1440p') baseShort = 1440;
+  else if (resolution === '2160p') baseShort = 2160;
 
   let width: number;
   let height: number;
@@ -58,14 +76,22 @@ export function computeAspectDimensions(
     height = Math.round(width / targetAspect);
   }
 
-  // Ensure even dimensions for H.264 / VP9 encoding compatibility
+  // Ensure even dimensions for H.264 / VP9 encoding compatibility and snap near-standard dimensions (3838 -> 3840)
   width = Math.max(16, Math.round(width / 2) * 2);
   height = Math.max(16, Math.round(height / 2) * 2);
+  if (Math.abs(width - 1280) <= 6 && height === 720) width = 1280;
+  if (Math.abs(width - 1920) <= 6 && height === 1080) width = 1920;
+  if (Math.abs(width - 2560) <= 6 && height === 1440) width = 2560;
+  if (Math.abs(width - 3840) <= 8 && height === 2160) width = 3840;
+  if (Math.abs(height - 1280) <= 6 && width === 720) height = 1280;
+  if (Math.abs(height - 1920) <= 6 && width === 1080) height = 1920;
+  if (Math.abs(height - 2560) <= 6 && width === 1440) height = 2560;
+  if (Math.abs(height - 3840) <= 8 && width === 2160) height = 3840;
   return { width, height };
 }
 
 /**
- * Draws a video/canvas frame onto destination ctx honoring aspect ratio crop/blur-fill,
+ * Draws a video/canvas frame onto destination ctx honoring cropRect, aspect ratio crop/blur-fill,
  * zoom, pan offset, and optional impact pulse zoom.
  */
 export function drawFramedSource(
@@ -82,7 +108,14 @@ export function drawFramedSource(
   ctx.fillStyle = '#050608';
   ctx.fillRect(0, 0, dstW, dstH);
 
-  const srcRatio = srcW / Math.max(1, srcH);
+  const hasCrop = !isFullCrop(aspect.cropRect);
+  const norm = hasCrop ? normalizeCropRect(aspect.cropRect) : null;
+  const sx = norm ? norm.x * srcW : 0;
+  const sy = norm ? norm.y * srcH : 0;
+  const sw = norm ? Math.max(1, norm.w * srcW) : srcW;
+  const sh = norm ? Math.max(1, norm.h * srcH) : srcH;
+
+  const srcRatio = sw / Math.max(1, sh);
   const dstRatio = dstW / Math.max(1, dstH);
 
   if (aspect.blurFill && Math.abs(srcRatio - dstRatio) > 0.08) {
@@ -98,7 +131,7 @@ export function drawFramedSource(
       bgW = dstW * 1.15;
       bgH = bgW / srcRatio;
     }
-    ctx.drawImage(source, (dstW - bgW) / 2, (dstH - bgH) / 2, bgW, bgH);
+    ctx.drawImage(source, sx, sy, sw, sh, (dstW - bgW) / 2, (dstH - bgH) / 2, bgW, bgH);
     ctx.restore();
 
     // Foreground fit with zoom
@@ -115,7 +148,7 @@ export function drawFramedSource(
     const maxShiftY = Math.max(0, (fgH - dstH) / 2);
     const x = (dstW - fgW) / 2 - aspect.cropOffsetX * maxShiftX;
     const y = (dstH - fgH) / 2 - aspect.cropOffsetY * maxShiftY;
-    ctx.drawImage(source, x, y, fgW, fgH);
+    ctx.drawImage(source, sx, sy, sw, sh, x, y, fgW, fgH);
   } else {
     // Cover fill + user crop pan & zoom
     let drawW: number;
@@ -131,7 +164,7 @@ export function drawFramedSource(
     const maxShiftY = Math.max(0, (drawH - dstH) / 2);
     const x = (dstW - drawW) / 2 - aspect.cropOffsetX * maxShiftX;
     const y = (dstH - drawH) / 2 - aspect.cropOffsetY * maxShiftY;
-    ctx.drawImage(source, x, y, drawW, drawH);
+    ctx.drawImage(source, sx, sy, sw, sh, x, y, drawW, drawH);
   }
 }
 
